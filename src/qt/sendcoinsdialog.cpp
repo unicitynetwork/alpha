@@ -503,7 +503,8 @@ bool SendCoinsDialog::trySendAlphaBatch()
 
     // The whole balance (or all selected coins) with the fee taken from it: every coin whole.
     const CAmount available{model->getAvailableBalance(&coin_control)};
-    const bool send_max{rcp.fSubtractFeeFromAmount && rcp.amount >= available};
+    // Exactly the balance ("Use available balance"); a larger amount is refused as usual, not reinterpreted.
+    const bool send_max{rcp.fSubtractFeeFromAmount && rcp.amount == available};
     // Decide without signing (no passphrase needed): a send one coin covers keeps the usual flow,
     // which asks for the passphrase once. So does a send the batch cannot plan, so the usual flow
     // reports why, unless the plan failed for a batch-only reason.
@@ -512,21 +513,28 @@ bool SendCoinsDialog::trySendAlphaBatch()
                                                      coin_control, /*sign=*/false);
         if (!plan) {
             const std::string err{util::ErrorString(plan).original};
-            if (err.find("transactions (one per coin)") == std::string::npos) return false;
+            if (err.find("(one per coin)") == std::string::npos) return false;
             Q_EMIT message(tr("Send Coins"), QString::fromStdString(util::ErrorString(plan).translated), CClientUIInterface::MSG_ERROR);
             return true;
         }
-        if (plan->size() <= 1) return false;
+        // One transaction: the usual flow, unless several coins are selected (it accepts only one).
+        if (plan->size() <= 1 && !coin_control.HasSelected()) return false;
     }
 
-    WalletModel::UnlockContext ctx(model->requestUnlock());
-    if (!ctx.isValid()) return true; // unlock cancelled
-    auto res = model->wallet().createAlphaBatch(dest, send_max ? 0 : rcp.amount, rcp.fSubtractFeeFromAmount, send_max,
-                                                coin_control, /*sign=*/true);
-    if (!res) {
-        Q_EMIT message(tr("Send Coins"), QString::fromStdString(util::ErrorString(res).translated), CClientUIInterface::MSG_ERROR);
-        return true;
+    // Sign, then lock again before the confirmation (as the usual flow does).
+    std::vector<interfaces::AlphaBatchTx> signed_txs;
+    {
+        WalletModel::UnlockContext ctx(model->requestUnlock());
+        if (!ctx.isValid()) return true; // unlock cancelled
+        auto signed_plan = model->wallet().createAlphaBatch(dest, send_max ? 0 : rcp.amount, rcp.fSubtractFeeFromAmount, send_max,
+                                                            coin_control, /*sign=*/true);
+        if (!signed_plan) {
+            Q_EMIT message(tr("Send Coins"), QString::fromStdString(util::ErrorString(signed_plan).translated), CClientUIInterface::MSG_ERROR);
+            return true;
+        }
+        signed_txs = std::move(*signed_plan);
     }
+    const auto* res = &signed_txs;
 
     const BitcoinUnit unit{model->getOptionsModel()->getDisplayUnit()};
     CAmount paid{0}, fee{0}, spent{0};

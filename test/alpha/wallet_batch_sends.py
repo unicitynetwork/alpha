@@ -98,14 +98,20 @@ def run(node):
             bad.append(f"{res['transactions']} transactions, fewest possible {min_txs}")
         check(name, not bad, "; ".join(bad))
 
-    def decoded_ok(name, res, dest):
-        bad = []
+    def decoded_ok(name, res, dest, wallet="user"):
+        bad, change_addrs = [], set()
         for txid in res["txids"]:
-            tx = node.cli("gettransaction", f"txid={txid}", "verbose=true", wallet="user")["decoded"]
+            tx = node.cli("gettransaction", f"txid={txid}", "verbose=true", wallet=wallet)["decoded"]
             if len(tx["vin"]) != 1:
                 bad.append(f"{txid}: {len(tx['vin'])} inputs")
             if not in_mempool(txid):
                 bad.append(f"{txid}: not in the mempool")
+            for o in tx["vout"]:
+                a = o["scriptPubKey"].get("address")
+                if a and a != dest:
+                    if a in change_addrs:
+                        bad.append(f"change address {a} used twice")
+                    change_addrs.add(a)
         check(name, not bad, "; ".join(bad))
 
     dest = node.cli("getnewaddress", wallet="miner")
@@ -246,6 +252,37 @@ def run(node):
     res = two(address=dest, amount=Decimal(5) + 300 * SAT, subtractfeefromamount=True)
     gross_ok("fee from amount, 5 + 300 sat: broadcast", res, Decimal(5) + 300 * SAT, txs=2)
     check("fee from amount, 5 + 300 sat: complete, all in the mempool", res["complete"] and all(in_mempool(t) for t in res["txids"]))
+    mine()
+
+    # A batch with two change outputs (a coin spent partly to avoid a dust remainder, then the last
+    # one) gives each its own change address.
+    node.cli("createwallet", "wallet_name=four")
+    for _ in range(3):
+        node.cli("sendtoaddress", f"address={node.cli('getnewaddress', wallet='four')}", "amount=5", wallet="miner")
+    mine()
+    four = lambda **n: node.cli("sendbatch", *[f"{k}={json.dumps(v) if isinstance(v, bool) else v}" for k, v in n.items()], wallet="four")
+    pay = sorted((d["paid"] for d in four(address=dest, send_max=True, dry_run=True)["details"]), reverse=True)
+    amt = pay[0] + pay[1] + 100 * SAT
+    res = four(address=dest, amount=amt)
+    plan_ok("two change outputs: exact amount", res, dest, amt)
+    check("two change outputs: the plan has them", sum(1 for d in res["details"] if d["change"]) >= 2, str(res["details"]))
+    decoded_ok("two change outputs: separate change addresses, in the mempool", res, dest, wallet="four")
+    mine()
+
+    # Amounts below dust, and misspelled options, are refused up front.
+    fails("an amount below dust: refused", lambda: four(address=dest, amount=f"{SAT:f}"), "dust limit")
+    fails("a misspelled option: refused", lambda: node.cli("sendbatch", f"address={dest}", "amount=1", "options=" + json.dumps({"subtractfeefromamout": True}), wallet="four"),
+          "Unexpected key")
+
+    # A send one coin covers may spend trusted unconfirmed change, as sendtoaddress would.
+    node.cli("createwallet", "wallet_name=three")
+    for v in ("9", "1"):
+        node.cli("sendtoaddress", f"address={node.cli('getnewaddress', wallet='three')}", f"amount={v}", wallet="miner")
+    mine()
+    node.cli("sendtoaddress", f"address={dest}", "amount=2", wallet="three")  # spends the 9: about 7 unconfirmed change
+    res = node.cli("sendbatch", f"address={dest}", "amount=3", wallet="three")
+    check("one coin covers, unconfirmed change only: one transaction, in the mempool",
+          res["transactions"] == 1 and res["complete"] and res["amount"] == Decimal(3), str(res))
     mine()
 
     # Everything: every coin whole, the wallet ends empty but for coins too small to pay their fee.

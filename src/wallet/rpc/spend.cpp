@@ -331,8 +331,8 @@ RPCHelpMan sendbatch()
         "Alpha transactions spend exactly one coin, so a send no single coin covers is split into\n"
         "the fewest one-input transactions: coins are spent whole, largest first, and the last\n"
         "transaction uses the smallest coin that covers what is left (with change). Each transaction\n"
-        "pays its own fee. Only confirmed coins are used. All are created and checked before any is broadcast.\n"
-        "A send one coin covers gives a single transaction, as sendtoaddress would." +
+        "pays its own fee. A batch uses only confirmed coins. All are created and checked before any is broadcast.\n"
+        "A send one coin covers gives a single transaction, as sendtoaddress would (which may spend unconfirmed change)." +
         HELP_REQUIRING_PASSPHRASE,
         {
             {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The Alpha address to send to."},
@@ -400,6 +400,20 @@ RPCHelpMan sendbatch()
     pwallet->BlockUntilSyncedToCurrentChain();
 
     const UniValue options{request.params[2].isNull() ? UniValue::VOBJ : request.params[2]};
+    RPCTypeCheckObj(options,
+        {
+            {"subtractfeefromamount", UniValueType(UniValue::VBOOL)},
+            {"send_max", UniValueType(UniValue::VBOOL)},
+            {"inputs", UniValueType(UniValue::VARR)},
+            {"max_transactions", UniValueType(UniValue::VNUM)},
+            {"dry_run", UniValueType(UniValue::VBOOL)},
+            {"conf_target", UniValueType(UniValue::VNUM)},
+            {"estimate_mode", UniValueType(UniValue::VSTR)},
+            {"fee_rate", UniValueType()}, // checked by SetFeeEstimateMode()
+            {"comment", UniValueType(UniValue::VSTR)},
+            {"comment_to", UniValueType(UniValue::VSTR)},
+        },
+        /*fAllowNull=*/true, /*fStrict=*/true);
     const bool send_max{options.exists("send_max") && options["send_max"].get_bool()};
     const bool subtract_fee{options.exists("subtractfeefromamount") && options["subtractfeefromamount"].get_bool()};
     const bool dry_run{options.exists("dry_run") && options["dry_run"].get_bool()};
@@ -408,6 +422,7 @@ RPCHelpMan sendbatch()
     if (send_max && !request.params[1].isNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Give either an amount or send_max, not both");
     if (!send_max && request.params[1].isNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Missing amount (or send_max)");
     const CAmount amount{send_max ? 0 : AmountFromValue(request.params[1])};
+    if (!send_max && amount <= 0) throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount for send");
 
     CTxDestination dest = DecodeDestination(request.params[0].get_str());
     if (!IsValidDestination(dest)) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
@@ -434,7 +449,8 @@ RPCHelpMan sendbatch()
         const std::string err{util::ErrorString(res).original};
         const bool funds{err.find("Insufficient") != std::string::npos || err.find("No confirmed coins") != std::string::npos ||
                          err.find("large enough") != std::string::npos || err.find("too small") != std::string::npos};
-        throw JSONRPCError(funds ? RPC_WALLET_INSUFFICIENT_FUNDS : RPC_WALLET_ERROR, err);
+        const bool dust{err.find("dust limit") != std::string::npos};
+        throw JSONRPCError(dust ? RPC_INVALID_PARAMETER : funds ? RPC_WALLET_INSUFFICIENT_FUNDS : RPC_WALLET_ERROR, err);
     }
 
     mapValue_t map_value;

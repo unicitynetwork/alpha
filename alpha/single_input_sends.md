@@ -17,8 +17,9 @@ The wallet (Alpha Qt and `alpha-cli`) now builds every transaction from a single
 
 A send to one address that no single coin covers goes out as several one-input transactions,
 the fewest possible: coins are spent whole, largest first, and the last transaction uses the
-smallest coin that covers what is left (with change). Each pays its own fee. Only confirmed coins
-are used, so the new transactions never chain onto unconfirmed ones. All are created and checked
+smallest coin that covers what is left (with change). Each pays its own fee. A batch uses only confirmed
+coins, so its transactions never chain onto unconfirmed ones (a send one coin covers is the usual
+single transaction, which may spend unconfirmed change). All are created and checked
 to pay exactly the amount before any is broadcast.
 
 - **Qt:** press Send as usual. If the amount needs more than one coin, the confirmation shows how

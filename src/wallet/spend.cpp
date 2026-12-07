@@ -1498,27 +1498,56 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
             return util::Error{strprintf(_("Input %s is not a confirmed, unlocked, spendable coin of this wallet"), o.ToString())};
         }
     }
-    if (pool.empty()) return util::Error{_("No confirmed coins available to send")};
-    std::sort(pool.begin(), pool.end(), [](const COutput& a, const COutput& b) { return a.txout.nValue > b.txout.nValue; });
-
-    // One change address for the whole batch (usually only the last transaction has change); it is
-    // kept only for a signed plan, so dry runs and trial plans do not use up addresses.
-    ReserveDestination reserve(&wallet, wallet.TransactionChangeType(
-        coin_control.m_change_type ? *coin_control.m_change_type : wallet.m_default_change_type, {CRecipient{dest, 0, false}}));
-    if (std::get_if<CNoDestination>(&base.destChange)) {
-        auto change{reserve.GetReservedDestination(/*internal=*/true)};
-        if (!change) return util::Error{_("Transaction needs a change address, but we can't generate it.")};
-        base.destChange = *change;
-    }
 
     const CScript script{GetScriptForDestination(dest)};
     const CAmount dust{GetDustThreshold(CTxOut(0, script), wallet.chain().relayDustFee())};
+    if (!send_max && amount < dust) {
+        return util::Error{strprintf(_("The amount is below the dust limit of %s %s."), FormatMoney(dust), CURRENCY_UNIT)};
+    }
+
+    // A fresh change address for each transaction that has change (never one address for several
+    // change outputs: that links them, and with avoid_reuse hides the later ones). Addresses are kept
+    // only for a signed plan, so dry runs and trial plans do not use them up.
+    const bool own_change{std::get_if<CNoDestination>(&coin_control.destChange) != nullptr};
+    const OutputType change_type{wallet.TransactionChangeType(
+        coin_control.m_change_type ? *coin_control.m_change_type : wallet.m_default_change_type, {CRecipient{dest, 0, false}})};
+    std::vector<std::unique_ptr<ReserveDestination>> kept; // change addresses of the batch's transactions
+    std::unique_ptr<ReserveDestination> pending;           // reserved for the transaction being built
+    auto build = [&](CCoinControl cc, CAmount send, bool sffo) -> util::Result<CreatedTransactionResult> {
+        if (own_change) {
+            if (!pending) pending = std::make_unique<ReserveDestination>(&wallet, change_type);
+            auto change{pending->GetReservedDestination(/*internal=*/true)};
+            if (!change) return util::Error{_("Transaction needs a change address, but we can't generate it.")};
+            cc.destChange = *change;
+        }
+        return CreateTransaction(wallet, {CRecipient{dest, send, sffo}}, std::nullopt, cc, sign);
+    };
+    // A transaction joins the batch: if it has change, its address is now taken.
+    auto took = [&](const CreatedTransactionResult& r) {
+        if (own_change && r.change_pos && pending) kept.push_back(std::move(pending));
+    };
+    auto keep_all = [&] {
+        if (sign) for (auto& rd : kept) rd->KeepDestination();
+    };
+
+    // A send one coin covers is that one transaction, chosen by the wallet's usual rules (which may
+    // spend trusted unconfirmed change), exactly as sendtoaddress would make it.
+    std::optional<CreatedTransactionResult> single;
+    if (!send_max && !coin_control.HasSelected()) {
+        CCoinControl cc{base};
+        cc.m_allow_other_inputs = true;
+        auto r{build(cc, amount, subtract_fee)};
+        if (r && r->tx->vin.size() == 1) single = std::move(*r);
+    }
+
+    if (!single && pool.empty()) return util::Error{_("No confirmed coins available to send")};
+    std::sort(pool.begin(), pool.end(), [](const COutput& a, const COutput& b) { return a.txout.nValue > b.txout.nValue; });
 
     // One transaction spending `coin` alone and paying `send` (or `send` less the fee, if `sffo`).
     auto make = [&](const COutput& coin, CAmount send, bool sffo) {
         CCoinControl cc{base};
         cc.Select(coin.outpoint);
-        return CreateTransaction(wallet, {CRecipient{dest, send, sffo}}, std::nullopt, cc, sign);
+        return build(cc, send, sffo);
     };
     auto change_of = [](const CreatedTransactionResult& r) {
         return r.change_pos ? r.tx->vout[*r.change_pos].nValue : CAmount{0};
@@ -1537,6 +1566,7 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
         batch.change += change_of(r);
         batch.fee += r.fee;
         batch.delivered += paid(r);
+        took(r);
         batch.txs.push_back(std::move(r));
     };
     // What a transaction counts towards `amount`: paid to the recipient, or with subtract_fee what
@@ -1560,7 +1590,7 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
             add(i, std::move(*r));
         }
         if (batch.txs.empty()) return util::Error{_("No coin is large enough to pay its own fee")};
-        if (sign) reserve.KeepDestination();
+        keep_all();
         return batch;
     }
 
@@ -1570,6 +1600,18 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
                                      FormatMoney(batch.delivered), CURRENCY_UNIT)};
     };
     CAmount remaining{amount};
+    if (single) {
+        const COutPoint& in{single->tx->vin.at(0).prevout};
+        const CWalletTx* prev{wallet.GetWalletTx(in.hash)};
+        if (!prev || in.n >= prev->tx->vout.size()) return util::Error{_("Internal error: the coin of this send is not in the wallet.")};
+        batch.coins_value += prev->tx->vout[in.n].nValue;
+        batch.change += change_of(*single);
+        batch.fee += single->fee;
+        batch.delivered += paid(*single);
+        took(*single);
+        batch.txs.push_back(std::move(*single));
+        remaining = 0;
+    }
     while (remaining > 0) {
         if (batch.txs.size() == max_txs) {
             return util::Error{strprintf(_("This send needs more than %u transactions (one per coin). "
@@ -1637,7 +1679,7 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
         return util::Error{strprintf(_("Internal error: the batch plan pays %s for %s. Nothing was sent."),
                                      FormatMoney(batch.delivered), FormatMoney(amount))};
     }
-    if (sign) reserve.KeepDestination();
+    keep_all();
     return batch;
 }
 // !ALPHA END
