@@ -15,6 +15,7 @@
 #include <interfaces/node.h>
 #include <key_io.h>
 #include <policy/policy.h>
+#include <primitives/block.h>
 #include <wallet/coincontrol.h>
 #include <wallet/coinselection.h>
 #include <wallet/wallet.h>
@@ -513,6 +514,10 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
 
     // stats
     l1->setText(QString::number(nQuantity));                                 // Quantity
+    // !ALPHA: one coin per transaction; flag a larger selection in this dialog and the send dialog.
+    const bool too_many_coins{g_isAlpha && nQuantity > 1};
+    l1->setStyleSheet(too_many_coins ? "QLabel { color: red; font-weight: bold; }" : "");
+    l1->setToolTip(too_many_coins ? tr("Alpha transactions spend exactly one coin: select one.") : QString());
     l2->setText(BitcoinUnits::formatWithUnit(nDisplayUnit, nAmount));        // Amount
     l3->setText(BitcoinUnits::formatWithUnit(nDisplayUnit, nPayFee));        // Fee
     l4->setText(BitcoinUnits::formatWithUnit(nDisplayUnit, nAfterFee));      // After Fee
@@ -541,8 +546,11 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
 
     // Insufficient funds
     QLabel *label = dialog->findChild<QLabel *>("labelCoinControlInsuffFunds");
-    if (label)
-        label->setVisible(nChange < 0);
+    if (label) {
+        // !ALPHA: a transaction spends exactly one coin, so more than one selected coin cannot be sent.
+        if (g_isAlpha) label->setText(too_many_coins ? tr("Select one coin: Alpha transactions spend exactly one.") : tr("Insufficient funds!"));
+        label->setVisible(too_many_coins || nChange < 0);
+    }
 }
 
 void CoinControlDialog::changeEvent(QEvent* e)

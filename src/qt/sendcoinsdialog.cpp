@@ -23,6 +23,7 @@
 #include <key_io.h>
 #include <node/interface_ui.h>
 #include <policy/fees.h>
+#include <primitives/block.h>
 #include <txmempool.h>
 #include <validation.h>
 #include <wallet/coincontrol.h>
@@ -800,6 +801,28 @@ void SendCoinsDialog::useAvailableBalance(SendCoinsEntry* entry)
 
     // Calculate available amount to send.
     CAmount amount = model->getAvailableBalance(&coin_control);
+
+    // !ALPHA: a transaction spends exactly one coin, so one send can move at most the selected
+    // coin (coin control) or else the wallet's largest coin, not the whole balance.
+    if (g_isAlpha) {
+        CAmount largest{0};
+        if (coin_control.HasSelected()) {
+            const std::vector<COutPoint> selected{coin_control.ListSelected()};
+            if (selected.size() == 1) {
+                for (const auto& out : model->wallet().getCoins(selected)) {
+                    if (!out.is_spent) largest = std::max(largest, out.txout.nValue);
+                }
+            }
+        } else {
+            for (const auto& [dest, coins] : model->wallet().listCoins()) {
+                for (const auto& [outpoint, out] : coins) {
+                    if (!out.is_spent && !model->wallet().isLockedCoin(outpoint)) largest = std::max(largest, out.txout.nValue);
+                }
+            }
+        }
+        amount = std::min(amount, largest);
+    }
+    // !ALPHA END
     for (int i = 0; i < ui->entries->count(); ++i) {
         SendCoinsEntry* e = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
         if (e && !e->isHidden() && e != entry) {

@@ -24,6 +24,7 @@
 #include <qt/transactiontablemodel.h>
 #include <qt/transactionview.h>
 #include <qt/walletmodel.h>
+#include <primitives/block.h>
 #include <script/solver.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
@@ -179,6 +180,65 @@ void VerifyUseAvailableBalance(SendCoinsDialog& sendCoinsDialog, const WalletMod
     QVERIFY(send_entry->getValue().amount == sum_selected_coins);
 }
 
+// !ALPHA
+// Alpha consensus allows exactly one input per transaction. With the Alpha rules on, the send
+// dialog must offer at most one coin's value ("use available balance": the largest coin, or the
+// one selected coin, or nothing for several selected coins), refuse a send no single coin covers
+// with the Alpha message, and send everything else with exactly one input.
+void VerifyAlphaSingleCoinSends(SendCoinsDialog& sendCoinsDialog, WalletModel& walletModel, CWallet& wallet)
+{
+    struct AlphaScope {
+        const bool prev{g_isAlpha};
+        AlphaScope() { g_isAlpha = true; }
+        ~AlphaScope() { g_isAlpha = prev; }
+    } alpha_scope; // restored on every exit, including a failed check
+    QVBoxLayout* entries = sendCoinsDialog.findChild<QVBoxLayout*>("entries");
+    SendCoinsEntry* send_entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
+    wallet::CCoinControl* coin_control = sendCoinsDialog.getCoinControl();
+
+    std::vector<std::pair<COutPoint, CAmount>> coins;
+    for (const auto& [dest, outs] : walletModel.wallet().listCoins()) {
+        for (const auto& [outpoint, out] : outs) coins.emplace_back(outpoint, out.txout.nValue);
+    }
+    QVERIFY(coins.size() >= 2);
+    CAmount largest{0};
+    for (const auto& c : coins) largest = std::max(largest, c.second);
+
+    coin_control->UnSelectAll();
+    Q_EMIT send_entry->useAvailableBalance(send_entry);
+    QCOMPARE(send_entry->getValue().amount, largest);
+
+    coin_control->Select(coins[0].first);
+    Q_EMIT send_entry->useAvailableBalance(send_entry);
+    QCOMPARE(send_entry->getValue().amount, coins[0].second);
+
+    coin_control->Select(coins[1].first);
+    Q_EMIT send_entry->useAvailableBalance(send_entry);
+    QCOMPARE(send_entry->getValue().amount, CAmount{0});
+    coin_control->UnSelectAll();
+    send_entry->findChild<QCheckBox*>("checkboxSubtractFeeFromAmount")->setCheckState(Qt::Unchecked);
+
+    // More than any single coin: refused with the Alpha message, nothing created.
+    QString error;
+    QMetaObject::Connection conn = QObject::connect(&walletModel, &WalletModel::message,
+        [&error](const QString&, const QString& msg, unsigned int) { error = msg; });
+    uint256 refused = SendCoins(wallet, sendCoinsDialog, PKHash(), largest + COIN, /*rbf=*/false);
+    QObject::disconnect(conn);
+    QVERIFY(refused.IsNull());
+    QVERIFY(error.contains("No single coin covers"));
+
+    // Within one coin: sent with exactly one input.
+    uint256 txid = SendCoins(wallet, sendCoinsDialog, PKHash(), 5 * COIN, /*rbf=*/false);
+    QVERIFY(!txid.IsNull());
+    {
+        LOCK(wallet.cs_wallet);
+        const wallet::CWalletTx* wtx = wallet.GetWalletTx(txid);
+        QVERIFY(wtx);
+        QCOMPARE(wtx->tx->vin.size(), size_t{1});
+    }
+}
+// !ALPHA END
+
 void SyncUpWallet(const std::shared_ptr<CWallet>& wallet, interfaces::Node& node)
 {
     WalletRescanReserver reserver(*wallet);
@@ -309,6 +369,9 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CWallet>& wallet)
     overviewPage.setWalletModel(&walletModel);
     walletModel.pollBalanceChanged(); // Manual balance polling update
     CompareBalance(walletModel, walletModel.wallet().getBalance(), overviewPage.findChild<QLabel*>("labelBalance"));
+
+    // !ALPHA: one coin per transaction in the send dialog.
+    VerifyAlphaSingleCoinSends(sendCoinsDialog, walletModel, *wallet);
 
     // Check Request Payment button
     ReceiveCoinsDialog receiveCoinsDialog(platformStyle.get());

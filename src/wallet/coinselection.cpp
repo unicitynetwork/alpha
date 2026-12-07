@@ -966,6 +966,7 @@ std::string GetAlgorithmName(const SelectionAlgorithm algo)
     case SelectionAlgorithm::SRD: return "srd";
     case SelectionAlgorithm::CG: return "cg";
     case SelectionAlgorithm::MANUAL: return "manual";
+    case SelectionAlgorithm::ALPHA_SINGLE: return "alpha_single";
     // No default case to allow for compiler to warn
     }
     assert(false);
