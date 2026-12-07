@@ -207,6 +207,17 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "send", 4, "replaceable"},
     { "send", 4, "solving_data"},
     { "sendall", 0, "recipients" },
+    // !ALPHA
+    { "sendbatch", 1, "amount" },
+    { "sendbatch", 2, "options" },
+    { "sendbatch", 2, "subtractfeefromamount" },
+    { "sendbatch", 2, "send_max" },
+    { "sendbatch", 2, "inputs" },
+    { "sendbatch", 2, "max_transactions" },
+    { "sendbatch", 2, "dry_run" },
+    { "sendbatch", 2, "conf_target" },
+    { "sendbatch", 2, "fee_rate" },
+    // !ALPHA END
     { "sendall", 1, "conf_target" },
     { "sendall", 3, "fee_rate"},
     { "sendall", 4, "options" },
