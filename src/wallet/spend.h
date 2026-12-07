@@ -227,6 +227,7 @@ struct AlphaBatch {
     CAmount delivered{0};     //!< paid to the recipient, all transactions together
     CAmount fee{0};           //!< all fees together
     CAmount coins_value{0};   //!< value of the coins spent
+    CAmount change{0};        //!< returned to the wallet as change
     CAmount skipped_value{0}; //!< send_max: coins too small to pay their own fee
     size_t skipped_coins{0};
 };
@@ -235,8 +236,9 @@ struct AlphaBatch {
  * Split a send to one destination into one-input transactions, the fewest possible (Alpha allows
  * one input per transaction). `amount` is what the recipient gets, or with `subtract_fee` what the
  * coins give up (the recipient gets it less all fees). `send_max` spends every coin whole. Coins come
- * from `coin_control`'s selection, or all available coins. Returns the signed (if `sign`), not yet
- * committed transactions, or an error when the coins cannot pay it or it needs more than `max_txs`.
+ * from `coin_control`'s selection, or all confirmed available coins. Returns the signed (if `sign`),
+ * not yet committed transactions, or an error when the coins cannot pay it or it needs more than
+ * `max_txs`. All transactions share one change address, kept in the wallet only when `sign`.
  */
 util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination& dest, CAmount amount, bool subtract_fee,
                                           bool send_max, const CCoinControl& coin_control, size_t max_txs, bool sign = true);

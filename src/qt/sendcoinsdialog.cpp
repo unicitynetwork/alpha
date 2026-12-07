@@ -501,27 +501,41 @@ bool SendCoinsDialog::trySendAlphaBatch()
     CCoinControl coin_control = *m_coin_control;
     if (coin_control.HasSelected() && coin_control.ListSelected().size() == 1) return false; // one chosen coin
 
-    WalletModel::UnlockContext ctx(model->requestUnlock());
-    if (!ctx.isValid()) return true; // unlock cancelled
-
     // The whole balance (or all selected coins) with the fee taken from it: every coin whole.
     const CAmount available{model->getAvailableBalance(&coin_control)};
     const bool send_max{rcp.fSubtractFeeFromAmount && rcp.amount >= available};
+    // Decide without signing (no passphrase needed): a send one coin covers keeps the usual flow,
+    // which asks for the passphrase once. So does a send the batch cannot plan, so the usual flow
+    // reports why, unless the plan failed for a batch-only reason.
+    {
+        auto plan = model->wallet().createAlphaBatch(dest, send_max ? 0 : rcp.amount, rcp.fSubtractFeeFromAmount, send_max,
+                                                     coin_control, /*sign=*/false);
+        if (!plan) {
+            const std::string err{util::ErrorString(plan).original};
+            if (err.find("transactions (one per coin)") == std::string::npos) return false;
+            Q_EMIT message(tr("Send Coins"), QString::fromStdString(util::ErrorString(plan).translated), CClientUIInterface::MSG_ERROR);
+            return true;
+        }
+        if (plan->size() <= 1) return false;
+    }
+
+    WalletModel::UnlockContext ctx(model->requestUnlock());
+    if (!ctx.isValid()) return true; // unlock cancelled
     auto res = model->wallet().createAlphaBatch(dest, send_max ? 0 : rcp.amount, rcp.fSubtractFeeFromAmount, send_max,
                                                 coin_control, /*sign=*/true);
     if (!res) {
         Q_EMIT message(tr("Send Coins"), QString::fromStdString(util::ErrorString(res).translated), CClientUIInterface::MSG_ERROR);
         return true;
     }
-    if (res->size() <= 1) return false; // one coin covers it: the usual single-transaction flow
 
     const BitcoinUnit unit{model->getOptionsModel()->getDisplayUnit()};
-    CAmount paid{0}, fee{0};
+    CAmount paid{0}, fee{0}, spent{0};
     QStringList lines;
     for (size_t i = 0; i < res->size(); ++i) {
         const auto& t = (*res)[i];
         paid += t.paid;
         fee += t.fee;
+        spent += t.paid + t.fee + t.change;
         QString line = tr("Transaction %1: %2 to the recipient, fee %3").arg(i + 1)
             .arg(BitcoinUnits::formatWithUnit(unit, t.paid), BitcoinUnits::formatWithUnit(unit, t.fee));
         if (t.change > 0) line += tr(", change %1").arg(BitcoinUnits::formatWithUnit(unit, t.change));
@@ -532,7 +546,11 @@ bool SendCoinsDialog::trySendAlphaBatch()
     if (!rcp.label.isEmpty()) question += " (" + GUIUtil::HtmlEscape(rcp.label) + ")";
     question += "<br/>" + tr("The recipient receives: <b>%1</b>").arg(BitcoinUnits::formatHtmlWithUnit(unit, paid));
     question += "<br/>" + tr("Total fee: %1").arg(BitcoinUnits::formatHtmlWithUnit(unit, fee));
-    const QString informative = tr("All %n transaction(s) are broadcast together; each pays its own fee.", "", res->size());
+    QString informative = tr("All %n transaction(s) are broadcast together; each pays its own fee.", "", res->size());
+    if (send_max && available > spent) {
+        informative += " " + tr("%1 in coins too small to pay their own fee (or not yet confirmed) stays in the wallet.")
+                                 .arg(BitcoinUnits::formatWithUnit(unit, available - spent));
+    }
 
     auto dialog = new SendConfirmationDialog(tr("Confirm send coins"), question, informative, lines.join("\n"),
                                              SEND_CONFIRM_DELAY, /*enable_send=*/true, /*always_show_unsigned=*/false, this);
@@ -540,11 +558,21 @@ bool SendCoinsDialog::trySendAlphaBatch()
     // TODO: Replace QDialog::exec() with safer QDialog::show().
     if (static_cast<QMessageBox::StandardButton>(dialog->exec()) != QMessageBox::Yes) return true;
 
-    interfaces::WalletValueMap value_map;
-    if (!rcp.message.isEmpty()) value_map.emplace("message", rcp.message.toStdString());
+    // As WalletModel::sendCoins: the message goes in the order form, the label in the address book.
+    interfaces::WalletOrderForm order_form;
+    if (!rcp.message.isEmpty()) order_form.emplace_back("Message", rcp.message.toStdString());
     for (const auto& t : *res) {
-        model->wallet().commitTransaction(t.tx, value_map, /*order_form=*/{});
+        model->wallet().commitTransaction(t.tx, /*value_map=*/{}, order_form);
         Q_EMIT coinsSent(t.tx->GetHash());
+    }
+    {
+        std::string name;
+        const std::string label{rcp.label.toStdString()};
+        if (!model->wallet().getAddress(dest, &name, /*is_mine=*/nullptr, /*purpose=*/nullptr)) {
+            model->wallet().setAddressBook(dest, label, wallet::AddressPurpose::SEND);
+        } else if (name != label) {
+            model->wallet().setAddressBook(dest, label, {});
+        }
     }
     accept();
     m_coin_control->UnSelectAll();

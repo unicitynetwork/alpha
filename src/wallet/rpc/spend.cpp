@@ -331,7 +331,7 @@ RPCHelpMan sendbatch()
         "Alpha transactions spend exactly one coin, so a send no single coin covers is split into\n"
         "the fewest one-input transactions: coins are spent whole, largest first, and the last\n"
         "transaction uses the smallest coin that covers what is left (with change). Each transaction\n"
-        "pays its own fee. All are created and checked before any is broadcast.\n"
+        "pays its own fee. Only confirmed coins are used. All are created and checked before any is broadcast.\n"
         "A send one coin covers gives a single transaction, as sendtoaddress would." +
         HELP_REQUIRING_PASSPHRASE,
         {
@@ -364,7 +364,9 @@ RPCHelpMan sendbatch()
         },
         RPCResult{RPCResult::Type::OBJ, "", "",
             {
-                {RPCResult::Type::BOOL, "complete", "Whether the transactions were broadcast (false for dry_run)"},
+                {RPCResult::Type::BOOL, "complete", "Whether every transaction was broadcast and is in the mempool (false for dry_run)"},
+                {RPCResult::Type::ARR, "not_in_mempool", /*optional=*/true, "Committed transactions the mempool did not accept; abandon them (abandontransaction) to free their coins",
+                    {{RPCResult::Type::STR_HEX, "", ""}}},
                 {RPCResult::Type::NUM, "transactions", "Number of transactions"},
                 {RPCResult::Type::STR_AMOUNT, "amount", "What the recipient receives, all transactions together"},
                 {RPCResult::Type::STR_AMOUNT, "fee", "All fees together"},
@@ -394,6 +396,7 @@ RPCHelpMan sendbatch()
 {
     std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
     if (!pwallet) return UniValue::VNULL;
+    if (!g_isAlpha) throw JSONRPCError(RPC_METHOD_NOT_FOUND, "sendbatch is only available on Alpha chains (one input per transaction)");
     pwallet->BlockUntilSyncedToCurrentChain();
 
     const UniValue options{request.params[2].isNull() ? UniValue::VOBJ : request.params[2]};
@@ -427,7 +430,12 @@ RPCHelpMan sendbatch()
     if (!dry_run) EnsureWalletIsUnlocked(*pwallet);
 
     auto res{CreateAlphaBatch(*pwallet, dest, amount, subtract_fee, send_max, coin_control, static_cast<size_t>(max_txs), /*sign=*/!dry_run)};
-    if (!res) throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, util::ErrorString(res).original);
+    if (!res) {
+        const std::string err{util::ErrorString(res).original};
+        const bool funds{err.find("Insufficient") != std::string::npos || err.find("No confirmed coins") != std::string::npos ||
+                         err.find("large enough") != std::string::npos || err.find("too small") != std::string::npos};
+        throw JSONRPCError(funds ? RPC_WALLET_INSUFFICIENT_FUNDS : RPC_WALLET_ERROR, err);
+    }
 
     mapValue_t map_value;
     if (options.exists("comment") && !options["comment"].get_str().empty()) map_value["comment"] = options["comment"].get_str();
@@ -449,11 +457,18 @@ RPCHelpMan sendbatch()
         details.push_back(d);
         txids.push_back(r.tx->GetHash().GetHex());
     }
+    UniValue rejected(UniValue::VARR);
     if (!dry_run) {
-        for (const auto& r : res->txs) pwallet->CommitTransaction(r.tx, map_value, /*orderForm=*/{});
+        for (const auto& r : res->txs) {
+            pwallet->CommitTransaction(r.tx, map_value, /*orderForm=*/{});
+            // CommitTransaction keeps a transaction the mempool refuses; say which, so it can be abandoned.
+            const CWalletTx* wtx{pwallet->GetWalletTx(r.tx->GetHash())};
+            if (!wtx || !wtx->InMempool()) rejected.push_back(r.tx->GetHash().GetHex());
+        }
     }
     UniValue result(UniValue::VOBJ);
-    result.pushKV("complete", !dry_run);
+    result.pushKV("complete", !dry_run && rejected.empty());
+    if (!rejected.empty()) result.pushKV("not_in_mempool", rejected);
     result.pushKV("transactions", (uint64_t)res->txs.size());
     result.pushKV("amount", ValueFromAmount(res->delivered));
     result.pushKV("fee", ValueFromAmount(res->fee));

@@ -184,7 +184,72 @@ def run(node):
               k is not None and k <= res["transactions"] <= k + 1 and (res["transactions"] == k or amount > edge - 1000 * SAT),
               f"{res['transactions']} vs {k}")
 
+    def gross_ok(name, res, amount, txs=None):
+        """subtractfeefromamount: the coins give up the amount (a dropped change output more at most),
+        the recipient gets that less all fees, nothing is dust, no coin twice."""
+        bad, seen = [], set()
+        taken = sum(d["paid"] + d["fee"] for d in res["details"])
+        for d in res["details"]:
+            if d["input"] in seen:
+                bad.append(f"coin {d['input']} used twice")
+            seen.add(d["input"])
+            if d["paid"] < DUST or (d["change"] and d["change"] < DUST):
+                bad.append(f"dust output in {d['txid']}")
+        if taken < amount or taken - amount > len(res["details"]) * Decimal("0.0001"):
+            bad.append(f"coins give up {taken} for {amount}")
+        if res["amount"] != taken - res["fee"]:
+            bad.append(f"recipient gets {res['amount']}, expected {taken - res['fee']}")
+        if txs is not None and res["transactions"] != txs:
+            bad.append(f"{res['transactions']} transactions, expected {txs}")
+        check(name, not bad, "; ".join(bad))
+
+    for amount in amounts:
+        try:
+            res = batch(address=dest, amount=amount, subtractfeefromamount=True, dry_run=True)
+        except RuntimeError as e:
+            check(f"sweep, fee from amount {amount}: planned", False, str(e))
+            continue
+        gross_ok(f"sweep, fee from amount {amount}: coins give up the amount, recipient gets it less fees", res, amount)
+
+    # Dry runs do not use up change addresses.
+    before = node.cli("getwalletinfo", wallet="user")["keypoolsize_hd_internal"]
+    for _ in range(3):
+        batch(address=dest, amount=20, dry_run=True)
+    check("dry runs leave the change keypool as it was",
+          node.cli("getwalletinfo", wallet="user")["keypoolsize_hd_internal"] == before)
+
+    # Locked and unconfirmed coins cannot be chosen as inputs.
+    unspent = node.cli("listunspent", wallet="user")
+    lock = {"txid": unspent[0]["txid"], "vout": unspent[0]["vout"]}
+    node.cli("lockunspent", "unlock=false", f"transactions={json.dumps([lock])}", wallet="user")
+    fails("a locked coin as input: refused", lambda: batch(address=dest, amount=1, inputs=[lock]), "not a confirmed, unlocked")
+    node.cli("lockunspent", "unlock=true", f"transactions={json.dumps([lock])}", wallet="user")
+    txid = node.cli("sendtoaddress", f"address={dest}", "amount=1", wallet="user")
+    tx = node.cli("gettransaction", f"txid={txid}", "verbose=true", wallet="user")["decoded"]
+    change_n = next(o["n"] for o in tx["vout"] if Decimal(str(o["value"])) != Decimal(1))
+    fails("an unconfirmed coin as input: refused", lambda: batch(address=dest, amount=0.5, inputs=[{"txid": txid, "vout": change_n}]),
+          "not a confirmed, unlocked")
+    mine()
+
+    # Fee from the amount near a dust remainder (a wallet with exactly two 5 ALPHA coins).
+    node.cli("createwallet", "wallet_name=two")
+    for _ in range(2):
+        node.cli("sendtoaddress", f"address={node.cli('getnewaddress', wallet='two')}", "amount=5", wallet="miner")
+    mine()
+    two = lambda **n: node.cli("sendbatch", *[f"{k}={json.dumps(v) if isinstance(v, bool) else v}" for k, v in n.items()], wallet="two")
+    amt = Decimal(5) + 300 * SAT
+    res = two(address=dest, amount=amt, subtractfeefromamount=True, dry_run=True)
+    gross_ok("fee from amount, 5 + 300 sat from coins 5 and 5: two transactions", res, amt, txs=2)
+    amt = Decimal(5) - 100 * SAT
+    res = two(address=dest, amount=amt, subtractfeefromamount=True, dry_run=True)
+    gross_ok("fee from amount, one coin just above the amount: one transaction", res, amt, txs=1)
+    res = two(address=dest, amount=Decimal(5) + 300 * SAT, subtractfeefromamount=True)
+    gross_ok("fee from amount, 5 + 300 sat: broadcast", res, Decimal(5) + 300 * SAT, txs=2)
+    check("fee from amount, 5 + 300 sat: complete, all in the mempool", res["complete"] and all(in_mempool(t) for t in res["txids"]))
+    mine()
+
     # Everything: every coin whole, the wallet ends empty but for coins too small to pay their fee.
+    full = batch(address=dest, send_max=True, dry_run=True)
     res = batch(address=dest, send_max=True)
     plan_ok("send_max: pays every coin less its fee", res, dest, full["amount"])
     decoded_ok("send_max: one input each, in the mempool", res, dest)
