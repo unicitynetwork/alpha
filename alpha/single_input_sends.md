@@ -22,11 +22,20 @@ coins, so its transactions never chain onto unconfirmed ones (a send one coin co
 single transaction, which may spend unconfirmed change). All are created and checked
 to pay exactly the amount before any is broadcast.
 
-- **Qt:** press Send as usual. If the amount needs more than one coin, the confirmation shows how
-  many transactions it takes, what the recipient receives and the total fee; confirming broadcasts
-  them all. "Use available balance" with "Subtract fee from amount" sends every coin (each less its
-  fee). With coin control, the selected coins are used. A send to several recipients at once is
-  still one transaction, so it must fit in one coin.
+- **Qt:** press Send as usual. If the amount needs more than one coin (or several coins are selected
+  in coin control), the send goes as in the web wallet:
+  1. **Planning**: a progress dialog shows how far the plan is (and how many transactions so far);
+     Cancel stops it. The window stays responsive.
+  2. **Review and sign**: recipient, amount, number of transactions, and one row per transaction
+     (coin spent, to recipient, change back to you, fee), with the total fee. Nothing is signed yet.
+     "Back to edit" returns to the form with your values, to change and plan again.
+  3. **Sign & broadcast**: the passphrase is asked now, and exactly the reviewed transactions are
+     signed (if a coin was spent or locked meanwhile, nothing is signed: plan again).
+  4. **Result**: a notice when all are sent; if the node refused some, a warning lists them and
+     offers to abandon them, which frees their coins.
+
+  "Use available balance" with "Subtract fee from amount" sends every coin (each less its fee). A send
+  one coin covers, and a send to several recipients at once, keep the usual single-transaction flow.
 - **alpha-cli:** `sendbatch`:
 
 ```
@@ -46,9 +55,8 @@ With `subtractfeefromamount` the coins give up the amount and the recipient gets
 fees. Where a transaction's change would be too small to keep, the wallet adds it to the
 recipient's output (as `sendtoaddress` does), so the coins can give up a few satoshis more.
 
-Qt notes: a batch is planned without the passphrase first; it is asked for once, only when the
-send is sent. Watch-only and external-signer wallets, and sends to several recipients, keep the
-usual single-transaction flow. The batch confirmation has no "Create Unsigned" (PSBT) option.
+Qt notes: watch-only and external-signer wallets keep the usual single-transaction flow. The batch
+review has no "Create Unsigned" (PSBT) option.
 
 ## Transactions stuck from older versions
 

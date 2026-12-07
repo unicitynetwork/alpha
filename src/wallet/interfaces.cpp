@@ -35,6 +35,7 @@
 #include <vector>
 
 using interfaces::AlphaBatchTx; // !ALPHA
+using interfaces::AlphaTxState; // !ALPHA
 using interfaces::Chain;
 using interfaces::FoundBlock;
 using interfaces::Handler;
@@ -293,9 +294,11 @@ public:
     }
     // !ALPHA
     util::Result<std::vector<AlphaBatchTx>> createAlphaBatch(const CTxDestination& dest, CAmount amount,
-        bool subtract_fee, bool send_max, const CCoinControl& coin_control, bool sign) override
+        bool subtract_fee, bool send_max, const CCoinControl& coin_control, bool sign, bool keep_change,
+        const std::function<bool(CAmount, CAmount, size_t)>& progress) override
     {
-        auto res = CreateAlphaBatch(*m_wallet, dest, amount, subtract_fee, send_max, coin_control, /*max_txs=*/500, sign);
+        auto res = CreateAlphaBatch(*m_wallet, dest, amount, subtract_fee, send_max, coin_control, /*max_txs=*/500, sign,
+                                    keep_change, progress);
         if (!res) return util::Error{util::ErrorString(res)};
         std::vector<AlphaBatchTx> out;
         for (const auto& r : res->txs) {
@@ -305,9 +308,52 @@ public:
             for (unsigned int i = 0; i < r.tx->vout.size(); ++i) {
                 (r.change_pos && i == *r.change_pos ? t.change : t.paid) += r.tx->vout[i].nValue;
             }
+            t.coin = t.paid + t.fee + t.change;
             out.push_back(std::move(t));
         }
         return out;
+    }
+    util::Result<std::vector<CTransactionRef>> signAlphaBatch(const std::vector<CTransactionRef>& txs) override
+    {
+        LOCK(m_wallet->cs_wallet);
+        std::vector<CTransactionRef> out;
+        std::set<COutPoint> seen;
+        for (const CTransactionRef& tx : txs) {
+            if (!tx || tx->vin.size() != 1) return util::Error{_("Alpha transactions spend exactly one coin.")};
+            const COutPoint& in{tx->vin[0].prevout};
+            const CWalletTx* prev{m_wallet->GetWalletTx(in.hash)};
+            if (!seen.insert(in).second || !prev || in.n >= prev->tx->vout.size() || m_wallet->IsSpent(in) ||
+                m_wallet->IsLockedCoin(in) || !(m_wallet->IsMine(prev->tx->vout[in.n]) & ISMINE_SPENDABLE) ||
+                m_wallet->GetTxDepthInMainChain(*prev) < 1 || m_wallet->IsTxImmatureCoinBase(*prev)) {
+                return util::Error{_("A coin of this plan is no longer available (spent or locked since it was planned). "
+                                     "Nothing was signed or sent: plan the send again.")};
+            }
+            CMutableTransaction mtx{*tx};
+            if (!m_wallet->SignTransaction(mtx)) return util::Error{_("Signing transaction failed")};
+            out.push_back(MakeTransactionRef(std::move(mtx)));
+        }
+        // The plan's change addresses were not kept while it was only planned: mark them used now, so
+        // the wallet does not hand them out again.
+        for (const CTransactionRef& tx : out) {
+            for (const CTxOut& o : tx->vout) {
+                if (!m_wallet->IsMine(o)) continue;
+                for (ScriptPubKeyMan* spk_man : m_wallet->GetScriptPubKeyMans(o.scriptPubKey)) spk_man->MarkUnusedAddresses(o.scriptPubKey);
+            }
+        }
+        return out;
+    }
+    std::vector<AlphaTxState> commitAlphaBatch(const std::vector<CTransactionRef>& txs, const WalletOrderForm& order_form) override
+    {
+        LOCK(m_wallet->cs_wallet);
+        std::vector<AlphaTxState> states;
+        for (const CTransactionRef& tx : txs) {
+            m_wallet->CommitTransaction(tx, /*mapValue=*/{}, order_form);
+            const CWalletTx* wtx{m_wallet->GetWalletTx(tx->GetHash())};
+            states.push_back(!m_wallet->GetBroadcastTransactions() ? AlphaTxState::NOT_BROADCAST
+                             : wtx && wtx->InMempool()             ? AlphaTxState::IN_MEMPOOL
+                                                                   : AlphaTxState::REFUSED);
+        }
+        return states;
     }
     // !ALPHA END
     void commitTransaction(CTransactionRef tx,

@@ -12,6 +12,7 @@
 #include <wallet/transaction.h>
 #include <wallet/wallet.h>
 
+#include <functional>
 #include <optional>
 
 namespace wallet {
@@ -238,10 +239,14 @@ struct AlphaBatch {
  * coins give up (the recipient gets it less all fees). `send_max` spends every coin whole. Coins come
  * from `coin_control`'s selection, or all confirmed available coins. Returns the signed (if `sign`),
  * not yet committed transactions, or an error when the coins cannot pay it or it needs more than
- * `max_txs`. All transactions share one change address, kept in the wallet only when `sign`.
+ * `max_txs`. Each transaction with change has its own change address, kept in the wallet only when
+ * `keep_change`. `progress` (optional) is called as planning goes on with the part of the amount
+ * planned so far (`done` of `total`) and the number of transactions; returning false cancels.
  */
+using AlphaBatchProgress = std::function<bool(CAmount done, CAmount total, size_t txs)>;
 util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination& dest, CAmount amount, bool subtract_fee,
-                                          bool send_max, const CCoinControl& coin_control, size_t max_txs, bool sign = true);
+                                          bool send_max, const CCoinControl& coin_control, size_t max_txs, bool sign,
+                                          bool keep_change, const AlphaBatchProgress& progress = {});
 // !ALPHA END
 
 /**

@@ -444,7 +444,7 @@ RPCHelpMan sendbatch()
     }
     if (!dry_run) EnsureWalletIsUnlocked(*pwallet);
 
-    auto res{CreateAlphaBatch(*pwallet, dest, amount, subtract_fee, send_max, coin_control, static_cast<size_t>(max_txs), /*sign=*/!dry_run)};
+    auto res{CreateAlphaBatch(*pwallet, dest, amount, subtract_fee, send_max, coin_control, static_cast<size_t>(max_txs), /*sign=*/!dry_run, /*keep_change=*/!dry_run)};
     if (!res) {
         const std::string err{util::ErrorString(res).original};
         const bool funds{err.find("Insufficient") != std::string::npos || err.find("No confirmed coins") != std::string::npos ||

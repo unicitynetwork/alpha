@@ -1473,7 +1473,8 @@ util::Result<CreatedTransactionResult> CreateTransaction(
  * to the recipient, so the coins can give up a few satoshis more.
  */
 util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination& dest, CAmount amount, bool subtract_fee,
-                                          bool send_max, const CCoinControl& coin_control, size_t max_txs, bool sign)
+                                          bool send_max, const CCoinControl& coin_control, size_t max_txs, bool sign,
+                                          bool keep_change, const AlphaBatchProgress& progress)
 {
     LOCK(wallet.cs_wallet);
     if (!send_max && amount <= 0) return util::Error{_("Invalid amount")};
@@ -1527,7 +1528,7 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
         if (own_change && r.change_pos && pending) kept.push_back(std::move(pending));
     };
     auto keep_all = [&] {
-        if (sign) for (auto& rd : kept) rd->KeepDestination();
+        if (keep_change) for (auto& rd : kept) rd->KeepDestination();
     };
 
     // A send one coin covers is that one transaction, chosen by the wallet's usual rules (which may
@@ -1576,7 +1577,11 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
     if (send_max) {
         // Every coin whole: the recipient gets each coin less its fee. Coins too small to pay their
         // own fee and a non-dust output are left out (and reported).
+        CAmount pool_value{0}, seen{0};
+        for (const COutput& c : pool) pool_value += c.txout.nValue;
         for (size_t i = 0; i < pool.size(); ++i) {
+            if (progress && !progress(seen, pool_value, batch.txs.size())) return util::Error{_("Planning cancelled.")};
+            seen += pool[i].txout.nValue;
             auto r{make(pool[i], pool[i].txout.nValue, /*sffo=*/true)};
             if (!r) {
                 batch.skipped_value += pool[i].txout.nValue;
@@ -1590,6 +1595,7 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
             add(i, std::move(*r));
         }
         if (batch.txs.empty()) return util::Error{_("No coin is large enough to pay its own fee")};
+        if (progress) progress(pool_value, pool_value, batch.txs.size());
         keep_all();
         return batch;
     }
@@ -1613,6 +1619,7 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
         remaining = 0;
     }
     while (remaining > 0) {
+        if (progress && !progress(amount - remaining, amount, batch.txs.size())) return util::Error{_("Planning cancelled.")};
         if (batch.txs.size() == max_txs) {
             return util::Error{strprintf(_("This send needs more than %u transactions (one per coin). "
                                            "Raise max_transactions, or send a smaller amount."), max_txs)};
@@ -1680,6 +1687,7 @@ util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination&
                                      FormatMoney(batch.delivered), FormatMoney(amount))};
     }
     keep_all();
+    if (progress) progress(amount, amount, batch.txs.size());
     return batch;
 }
 // !ALPHA END

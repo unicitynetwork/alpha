@@ -42,6 +42,7 @@
 #include <QObject>
 #include <QPushButton>
 #include <QTimer>
+#include <QTableWidget>
 #include <QVBoxLayout>
 #include <QTextEdit>
 #include <QListView>
@@ -240,14 +241,89 @@ void VerifyAlphaSingleCoinSends(SendCoinsDialog& sendCoinsDialog, WalletModel& w
     // Within one coin the plan is a single transaction, so the dialog keeps its usual flow.
     {
         auto plan = walletModel.wallet().createAlphaBatch(to, 5 * COIN, /*subtract_fee=*/false, /*send_max=*/false,
-                                                          wallet::CCoinControl{}, /*sign=*/false);
+                                                          wallet::CCoinControl{}, /*sign=*/false, /*keep_change=*/false);
         QVERIFY(plan);
         QCOMPARE(plan->size(), size_t{1});
     }
 
-    // More than any single coin: two one-input transactions, exactly the amount, no error.
-    SendCoins(wallet, sendCoinsDialog, to, largest + COIN, /*rbf=*/false);
+    // Planning reports progress and can be cancelled.
+    {
+        int calls{0};
+        bool in_range{true};
+        auto plan = walletModel.wallet().createAlphaBatch(to, largest + COIN, false, false, wallet::CCoinControl{}, false, false,
+            [&](CAmount done, CAmount total, size_t) { ++calls; in_range = in_range && done >= 0 && done <= total; return true; });
+        QVERIFY(plan);
+        QVERIFY(calls >= 2);
+        QVERIFY(in_range);
+        auto cancelled = walletModel.wallet().createAlphaBatch(to, largest + COIN, false, false, wallet::CCoinControl{}, false, false,
+            [](CAmount, CAmount, size_t) { return false; });
+        QVERIFY(!cancelled);
+        QVERIFY(util::ErrorString(cancelled).original.find("cancelled") != std::string::npos);
+    }
+
+    // A plan whose coin is no longer available is not signed (nothing of it).
+    {
+        auto plan = walletModel.wallet().createAlphaBatch(to, largest + COIN, false, false, wallet::CCoinControl{}, false, false);
+        QVERIFY(plan);
+        QCOMPARE(plan->size(), size_t{2});
+        std::vector<CTransactionRef> txs;
+        for (const auto& t : *plan) {
+            QVERIFY(t.tx->vin.size() == 1 && t.tx->vin[0].scriptWitness.IsNull() && t.tx->vin[0].scriptSig.empty()); // unsigned
+            QCOMPARE(t.coin, t.paid + t.fee + t.change);
+            txs.push_back(t.tx);
+        }
+        const COutPoint locked{txs[1]->vin[0].prevout};
+        WITH_LOCK(wallet.cs_wallet, wallet.LockCoin(locked));
+        auto stale = walletModel.wallet().signAlphaBatch(txs);
+        WITH_LOCK(wallet.cs_wallet, wallet.UnlockCoin(locked));
+        QVERIFY(!stale);
+        auto ok = walletModel.wallet().signAlphaBatch(txs);
+        QVERIFY(ok);
+        QCOMPARE(ok->size(), size_t{2});
+        for (size_t i = 0; i < 2; ++i) {
+            QVERIFY(!(*ok)[i]->vin[0].scriptWitness.IsNull() || !(*ok)[i]->vin[0].scriptSig.empty()); // signed
+            QVERIFY((*ok)[i]->vout == txs[i]->vout);           // exactly as planned
+        }
+    }
+
+    // More than any single coin: the plan is shown first. "Back to edit" sends nothing and keeps the
+    // form; "Sign & broadcast" sends two one-input transactions, exactly the amount, no error.
+    send_entry->findChild<QValidatedLineEdit*>("payTo")->setText(QString::fromStdString(EncodeDestination(to)));
+    send_entry->findChild<BitcoinAmountField*>("payAmount")->setValue(largest + COIN);
+    int review_rows{-1};
+    auto answer = [&](const char* button) {
+        auto timer = std::make_unique<QTimer>();
+        timer->setInterval(20);
+        QObject::connect(timer.get(), &QTimer::timeout, [button, &review_rows] {
+            for (QWidget* w : QApplication::topLevelWidgets()) {
+                if (!w->isVisible()) continue;
+                if (w->objectName() == "alphaBatchReview") {
+                    if (auto* table = w->findChild<QTableWidget*>("alphaBatchTable")) review_rows = table->rowCount();
+                    if (auto* b = w->findChild<QPushButton*>(button)) b->click();
+                } else if (w->objectName() == "alphaBatchRefused") {
+                    if (auto* b = w->findChild<QPushButton*>("alphaBatchKeep")) b->click();
+                }
+            }
+        });
+        timer->start();
+        return timer;
+    };
+    const unsigned int keypool_before{WITH_LOCK(wallet.cs_wallet, return wallet.GetKeyPoolSize())};
+    {
+        auto t = answer("alphaBatchBack");
+        QVERIFY(QMetaObject::invokeMethod(&sendCoinsDialog, "sendButtonClicked", Q_ARG(bool, false)));
+    }
     QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(review_rows, 2);
+    QCOMPARE(created.size(), size_t{0});
+    QCOMPARE(send_entry->getValue().amount, largest + COIN);
+    // Planning and going back use up no change addresses.
+    QCOMPARE(WITH_LOCK(wallet.cs_wallet, return wallet.GetKeyPoolSize()), keypool_before);
+    {
+        auto t = answer("alphaBatchSign");
+        QVERIFY(QMetaObject::invokeMethod(&sendCoinsDialog, "sendButtonClicked", Q_ARG(bool, false)));
+    }
+    QVERIFY2(error.isEmpty() || error == "2 transactions sent.", qPrintable(error));
     check_sent(2, largest + COIN);
 
     QObject::disconnect(conn);

@@ -51,6 +51,8 @@ struct WalletBalances;
 struct WalletTx;
 struct WalletTxOut;
 struct AlphaBatchTx; // !ALPHA
+//! !ALPHA: where a committed transaction ended up.
+enum class AlphaTxState { IN_MEMPOOL, NOT_BROADCAST, REFUSED };
 struct WalletTxStatus;
 struct WalletMigrationResult;
 
@@ -151,9 +153,20 @@ public:
 
     // !ALPHA
     //! Split a send to one destination into one-input transactions (Alpha allows one input per
-    //! transaction): the fewest possible, signed if `sign`, none committed. See CreateAlphaBatch().
+    //! transaction): the fewest possible, signed if `sign`, none committed. Change addresses are
+    //! kept if `keep_change`. `progress` may be called from this thread while planning; returning
+    //! false cancels. See CreateAlphaBatch().
     virtual util::Result<std::vector<AlphaBatchTx>> createAlphaBatch(const CTxDestination& dest, CAmount amount,
-        bool subtract_fee, bool send_max, const wallet::CCoinControl& coin_control, bool sign) = 0;
+        bool subtract_fee, bool send_max, const wallet::CCoinControl& coin_control, bool sign, bool keep_change,
+        const std::function<bool(CAmount done, CAmount total, size_t txs)>& progress = {}) = 0;
+
+    //! Sign the transactions of an unsigned plan exactly as planned. Fails, signing none, if a coin
+    //! of the plan is no longer this wallet's to spend (spent or locked since it was planned).
+    virtual util::Result<std::vector<CTransactionRef>> signAlphaBatch(const std::vector<CTransactionRef>& txs) = 0;
+
+    //! Commit (store and broadcast) each transaction and say where each one ended up.
+    virtual std::vector<AlphaTxState> commitAlphaBatch(const std::vector<CTransactionRef>& txs,
+        const WalletOrderForm& order_form) = 0;
     // !ALPHA END
 
     //! Commit transaction.
@@ -434,6 +447,7 @@ struct WalletTxStatus
 struct AlphaBatchTx
 {
     CTransactionRef tx;
+    CAmount coin{0};   //!< value of the coin it spends
     CAmount paid{0};   //!< to the recipient
     CAmount fee{0};
     CAmount change{0}; //!< back to the wallet
