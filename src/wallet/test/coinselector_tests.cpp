@@ -5,6 +5,7 @@
 #include <consensus/amount.h>
 #include <node/context.h>
 #include <policy/policy.h>
+#include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <random.h>
 #include <test/util/setup_common.h>
@@ -1582,6 +1583,115 @@ BOOST_FIXTURE_TEST_CASE(wallet_coinsresult_test, BasicTestingSetup)
         BOOST_CHECK_EQUAL(available_coins.Size(), 8);
     }
 }
+
+// !ALPHA
+/** Sets g_isAlpha for one test and restores it afterwards. */
+struct AlphaChainScope {
+    const bool prev{g_isAlpha};
+    AlphaChainScope() { g_isAlpha = true; }
+    ~AlphaChainScope() { g_isAlpha = prev; }
+};
+
+BOOST_AUTO_TEST_CASE(alpha_single_input_selection)
+{
+    FastRandomContext rand;
+    auto params = [&](CFeeRate feerate, bool avoid_partial) {
+        return CoinSelectionParams{rand, /*change_output_size=*/31, /*change_spend_size=*/68, /*min_change_target=*/CENT,
+                                   /*effective_feerate=*/feerate, /*long_term_feerate=*/feerate, /*discard_feerate=*/feerate,
+                                   /*tx_noinputs_size=*/10 + 31, /*avoid_partial=*/avoid_partial};
+    };
+    auto coins = [](std::vector<CAmount> values) {
+        return [values](CWallet& wallet) {
+            CoinsResult available_coins;
+            for (CAmount v : values) add_coin(available_coins, wallet, v, CFeeRate(0), 144, false, 0, true);
+            return available_coins;
+        };
+    };
+    CCoinControl cc;
+
+    {
+        // Without Alpha rules the wallet combines coins (upstream behaviour).
+        const auto res = select_coins(25 * COIN, params(CFeeRate(0), false), cc, coins({10 * COIN, 10 * COIN, 10 * COIN}), m_node);
+        BOOST_REQUIRE(res);
+        BOOST_CHECK_EQUAL(res->GetInputSet().size(), 3U);
+    }
+
+    AlphaChainScope alpha;
+    for (bool avoid_partial : {false, true}) {
+        for (CFeeRate feerate : {CFeeRate(0), CFeeRate(1000), CFeeRate(10000)}) {
+            const auto cs = params(feerate, avoid_partial);
+            {
+                // The smallest coin that covers the target on its own, never several.
+                const auto res = select_coins(5 * COIN, cs, cc, coins({3 * COIN, 7 * COIN, 20 * COIN, 50 * COIN}), m_node);
+                BOOST_REQUIRE(res);
+                BOOST_CHECK_EQUAL(res->GetInputSet().size(), 1U);
+                BOOST_CHECK_EQUAL((*res->GetInputSet().begin())->txout.nValue, 7 * COIN);
+                BOOST_CHECK(res->GetAlgo() == SelectionAlgorithm::ALPHA_SINGLE);
+            }
+            {
+                // One large coin rather than 1500 small ones.
+                const auto res = select_coins(49 * COIN, cs, cc, [](CWallet& wallet) {
+                    CoinsResult available_coins;
+                    for (int i = 0; i < 1500; i++) add_coin(available_coins, wallet, CAmount(0.05 * COIN), CFeeRate(0), 144, false, 0, true);
+                    add_coin(available_coins, wallet, 50 * COIN, CFeeRate(0), 144, false, 0, true);
+                    return available_coins;
+                }, m_node);
+                BOOST_REQUIRE(res);
+                BOOST_CHECK_EQUAL(res->GetInputSet().size(), 1U);
+                BOOST_CHECK_EQUAL((*res->GetInputSet().begin())->txout.nValue, 50 * COIN);
+            }
+            {
+                // Enough in total but in no single coin: a specific error, not "Insufficient funds".
+                const auto res = select_coins(25 * COIN, cs, cc, coins({10 * COIN, 10 * COIN, 10 * COIN}), m_node);
+                BOOST_CHECK(!res);
+                BOOST_CHECK(util::ErrorString(res).original.find("No single coin covers") != std::string::npos);
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(alpha_single_input_preset_inputs)
+{
+    AlphaChainScope alpha;
+    std::unique_ptr<CWallet> wallet = NewWallet(m_node);
+    FastRandomContext rand;
+    CoinSelectionParams cs_params{rand, /*change_output_size=*/31, /*change_spend_size=*/68, /*min_change_target=*/CENT,
+                                  /*effective_feerate=*/CFeeRate(1000), /*long_term_feerate=*/CFeeRate(1000), /*discard_feerate=*/CFeeRate(1000),
+                                  /*tx_noinputs_size=*/10 + 31, /*avoid_partial=*/false};
+    CoinsResult available_coins;
+    for (CAmount v : {1 * COIN, 2 * COIN, 30 * COIN}) add_coin(available_coins, *wallet, v, CFeeRate(1000), 144, false, 0, true);
+    std::vector<COutput> all = available_coins.All();
+    std::sort(all.begin(), all.end(), [](const COutput& a, const COutput& b) { return a.txout.nValue < b.txout.nValue; });
+    LOCK(wallet->cs_wallet);
+    auto preset = [&](std::vector<COutput> picked) {
+        CCoinControl cc;
+        for (const auto& c : picked) cc.Select(c.outpoint);
+        return std::make_pair(cc, *Assert(FetchSelectedInputs(*wallet, cc, cs_params)));
+    };
+    {
+        // Two manually selected coins: refused, even though together they would cover the target.
+        auto [cc, inputs] = preset({all[0], all[1]});
+        const auto res = SelectCoins(*wallet, available_coins, inputs, 2.5 * COIN, cc, cs_params);
+        BOOST_CHECK(!res);
+        BOOST_CHECK(util::ErrorString(res).original.find("exactly one coin") != std::string::npos);
+    }
+    {
+        // One selected coin too small: no other coin is added to it.
+        auto [cc, inputs] = preset({all[0]});
+        cc.m_allow_other_inputs = true;
+        const auto res = SelectCoins(*wallet, available_coins, inputs, 1.5 * COIN, cc, cs_params);
+        BOOST_CHECK(!res);
+        BOOST_CHECK(util::ErrorString(res).original.find("does not cover") != std::string::npos);
+    }
+    {
+        // One selected coin that covers: used alone.
+        auto [cc, inputs] = preset({all[2]});
+        const auto res = SelectCoins(*wallet, available_coins, inputs, 5 * COIN, cc, cs_params);
+        BOOST_REQUIRE(res);
+        BOOST_CHECK_EQUAL(res->GetInputSet().size(), 1U);
+    }
+}
+// !ALPHA END
 
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

@@ -10,6 +10,7 @@
 #include <interfaces/chain.h>
 #include <numeric>
 #include <policy/policy.h>
+#include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <script/signingprovider.h>
@@ -678,8 +679,48 @@ util::Result<SelectionResult> AttemptSelection(interfaces::Chain& chain, const C
     return util::Error();
 };
 
+// !ALPHA
+/** What a coin contributes towards the selection target (as OutputGroup::GetSelectionAmount does). */
+static CAmount AlphaSelectionAmount(const COutput& coin, const CoinSelectionParams& params)
+{
+    return params.m_subtract_fee_outputs ? coin.txout.nValue : coin.GetEffectiveValue();
+}
+
+/**
+ * Alpha consensus allows exactly one input per transaction (consensus/tx_check.cpp), so the
+ * selection is a single coin: the smallest one that covers the target on its own. Coins are
+ * taken one by one even when grouped by address, since a group of several coins would be
+ * several inputs.
+ */
+static util::Result<SelectionResult> SelectSingleAlphaCoin(const CAmount& nTargetValue, const Groups& groups,
+                                                           const CoinSelectionParams& coin_selection_params)
+{
+    std::shared_ptr<COutput> best;
+    CAmount best_amount{0};
+    for (const OutputGroup& group : groups.positive_group) {
+        for (const auto& coin : group.m_outputs) {
+            const CAmount amount{AlphaSelectionAmount(*coin, coin_selection_params)};
+            if (amount < nTargetValue) continue;
+            if (!best || amount < best_amount) {
+                best = coin;
+                best_amount = amount;
+            }
+        }
+    }
+    if (!best) return util::Error(); // no single coin covers the target
+    SelectionResult result(nTargetValue, SelectionAlgorithm::ALPHA_SINGLE);
+    result.AddInputs({best}, coin_selection_params.m_subtract_fee_outputs);
+    result.ComputeAndSetWaste(coin_selection_params.min_viable_change, coin_selection_params.m_cost_of_change, coin_selection_params.m_change_fee);
+    return result;
+}
+// !ALPHA END
+
 util::Result<SelectionResult> ChooseSelectionResult(interfaces::Chain& chain, const CAmount& nTargetValue, Groups& groups, const CoinSelectionParams& coin_selection_params)
 {
+    // !ALPHA: one input per transaction; the multi-input algorithms below are never used.
+    if (g_isAlpha) return SelectSingleAlphaCoin(nTargetValue, groups, coin_selection_params);
+    // !ALPHA END
+
     // Vector of results. We will choose the best one based on waste.
     std::vector<SelectionResult> results;
     std::vector<util::Result<SelectionResult>> errors;
@@ -761,6 +802,23 @@ util::Result<SelectionResult> SelectCoins(const CWallet& wallet, CoinsResult& av
     // Deduct preset inputs amount from the search target
     CAmount selection_target = nTargetValue - pre_set_inputs.total_amount;
 
+    // !ALPHA: one input per transaction. Manually selected coins (coin control, the inputs of
+    // fundrawtransaction / send / walletcreatefundedpsbt) can never be combined with others.
+    if (g_isAlpha) {
+        if (pre_set_inputs.coins.size() > 1) {
+            return util::Error{strprintf(_("Alpha transactions spend exactly one coin, but %u coins were selected. "
+                                           "Select a single coin, or send in several transactions. A transaction with several "
+                                           "inputs made by an older wallet can never confirm on Alpha: abandon it "
+                                           "(abandontransaction) to free its coins."), pre_set_inputs.coins.size())};
+        }
+        if (!pre_set_inputs.coins.empty() && selection_target > 0) {
+            return util::Error{_("The selected coin does not cover the amount plus fee. Alpha transactions spend "
+                                 "exactly one coin: select a larger coin, send a smaller amount, or, for a fee bump, "
+                                 "use a lower fee rate.")};
+        }
+    }
+    // !ALPHA END
+
     // Return if automatic coin selection is disabled, and we don't cover the selection target
     if (!coin_control.m_allow_other_inputs && selection_target > 0) {
         return util::Error{_("The preselected coins total amount does not cover the transaction target. "
@@ -785,6 +843,19 @@ util::Result<SelectionResult> SelectCoins(const CWallet& wallet, CoinsResult& av
 
     // Start wallet Coin Selection procedure
     auto op_selection_result = AutomaticCoinSelection(wallet, available_coins, selection_target, coin_selection_params);
+    // !ALPHA: the funds are there but in no single coin; say so instead of "Insufficient funds".
+    // (When a coin is large enough but was not eligible, e.g. unconfirmed, keep the general error.)
+    if (g_isAlpha && !op_selection_result && !HasErrorMsg(op_selection_result)) {
+        CAmount largest{0}; // what the largest coin can contribute after the fee to spend it
+        for (const COutput& coin : available_coins.All()) {
+            largest = std::max(largest, AlphaSelectionAmount(coin, coin_selection_params));
+        }
+        const bool one_covers{largest >= selection_target};
+        if (!one_covers) return util::Error{strprintf(_("No single coin covers the amount plus fee. Alpha transactions spend exactly one coin, "
+                                       "and the largest available coin provides %s %s after its input fee. Send less, or send in several transactions."),
+                                     FormatMoney(largest), CURRENCY_UNIT)};
+    }
+    // !ALPHA END
     if (!op_selection_result) return op_selection_result;
 
     // If needed, add preset inputs to the automatic coin selection result
@@ -826,6 +897,9 @@ util::Result<SelectionResult> AutomaticCoinSelection(const CWallet& wallet, Coin
                 {CoinEligibilityFilter(1, 6, 0), /*allow_mixed_output_types=*/false},
                 {CoinEligibilityFilter(1, 1, 0)},
         };
+        // !ALPHA: one coin per transaction, so a coin may be taken out of its address group on its own
+        // (groups hold at most OUTPUT_GROUP_MAX_ENTRIES coins; without this the rest could never be picked).
+        if (g_isAlpha) ordered_filters.push_back({CoinEligibilityFilter(1, 1, 0, 0, /*include_partial=*/true)});
         // Fall back to using zero confirmation change (but with as few ancestors in the mempool as
         // possible) if we cannot fund the transaction otherwise.
         if (wallet.m_spend_zero_conf_change) {

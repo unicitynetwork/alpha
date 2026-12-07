@@ -313,6 +313,7 @@ enum class SelectionAlgorithm : uint8_t
     SRD = 2,
     CG = 3,
     MANUAL = 4,
+    ALPHA_SINGLE = 5, // !ALPHA: one input per transaction (consensus/tx_check.cpp)
 };
 
 std::string GetAlgorithmName(const SelectionAlgorithm algo);

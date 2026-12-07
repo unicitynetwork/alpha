@@ -8,6 +8,7 @@
 #include <core_io.h>
 #include <key_io.h>
 #include <policy/policy.h>
+#include <primitives/block.h>
 #include <rpc/rawtransaction_util.h>
 #include <rpc/util.h>
 #include <script/script.h>
@@ -1511,6 +1512,13 @@ RPCHelpMan sendall()
                     total_input_value += output.txout.nValue;
                 }
             }
+
+            // !ALPHA: consensus allows exactly one input per transaction.
+            if (g_isAlpha && rawTx.vin.size() > 1) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Alpha transactions spend exactly one coin, but this would spend %u. "
+                    "Use the \"inputs\" option with a single coin, or send each coin in its own transaction.", rawTx.vin.size()));
+            }
+            // !ALPHA END
 
             // estimate final size of tx
             const TxSize tx_size{CalculateMaximumSignedTxSize(CTransaction(rawTx), pwallet.get())};
