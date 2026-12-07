@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+using interfaces::AlphaBatchTx; // !ALPHA
 using interfaces::Chain;
 using interfaces::FoundBlock;
 using interfaces::Handler;
@@ -290,6 +291,25 @@ public:
 
         return txr.tx;
     }
+    // !ALPHA
+    util::Result<std::vector<AlphaBatchTx>> createAlphaBatch(const CTxDestination& dest, CAmount amount,
+        bool subtract_fee, bool send_max, const CCoinControl& coin_control, bool sign) override
+    {
+        auto res = CreateAlphaBatch(*m_wallet, dest, amount, subtract_fee, send_max, coin_control, /*max_txs=*/500, sign);
+        if (!res) return util::Error{util::ErrorString(res)};
+        std::vector<AlphaBatchTx> out;
+        for (const auto& r : res->txs) {
+            AlphaBatchTx t;
+            t.tx = r.tx;
+            t.fee = r.fee;
+            for (unsigned int i = 0; i < r.tx->vout.size(); ++i) {
+                (r.change_pos && i == *r.change_pos ? t.change : t.paid) += r.tx->vout[i].nValue;
+            }
+            out.push_back(std::move(t));
+        }
+        return out;
+    }
+    // !ALPHA END
     void commitTransaction(CTransactionRef tx,
         WalletValueMap value_map,
         WalletOrderForm order_form) override

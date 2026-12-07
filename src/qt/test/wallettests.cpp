@@ -181,10 +181,10 @@ void VerifyUseAvailableBalance(SendCoinsDialog& sendCoinsDialog, const WalletMod
 }
 
 // !ALPHA
-// Alpha consensus allows exactly one input per transaction. With the Alpha rules on, the send
-// dialog must offer at most one coin's value ("use available balance": the largest coin, or the
-// one selected coin, or nothing for several selected coins), refuse a send no single coin covers
-// with the Alpha message, and send everything else with exactly one input.
+// Alpha consensus allows exactly one input per transaction. With the Alpha rules on: a send to one
+// recipient that no single coin covers goes out, after one confirmation, as several one-input
+// transactions paying exactly the amount; one a coin covers is a single one-input transaction; and
+// "use available balance" offers the whole balance (or the selected coins' total).
 void VerifyAlphaSingleCoinSends(SendCoinsDialog& sendCoinsDialog, WalletModel& walletModel, CWallet& wallet)
 {
     struct AlphaScope {
@@ -206,36 +206,51 @@ void VerifyAlphaSingleCoinSends(SendCoinsDialog& sendCoinsDialog, WalletModel& w
 
     coin_control->UnSelectAll();
     Q_EMIT send_entry->useAvailableBalance(send_entry);
-    QCOMPARE(send_entry->getValue().amount, largest);
-
+    QCOMPARE(send_entry->getValue().amount, walletModel.getAvailableBalance(coin_control));
     coin_control->Select(coins[0].first);
-    Q_EMIT send_entry->useAvailableBalance(send_entry);
-    QCOMPARE(send_entry->getValue().amount, coins[0].second);
-
     coin_control->Select(coins[1].first);
     Q_EMIT send_entry->useAvailableBalance(send_entry);
-    QCOMPARE(send_entry->getValue().amount, CAmount{0});
+    QCOMPARE(send_entry->getValue().amount, coins[0].second + coins[1].second);
     coin_control->UnSelectAll();
     send_entry->findChild<QCheckBox*>("checkboxSubtractFeeFromAmount")->setCheckState(Qt::Unchecked);
 
-    // More than any single coin: refused with the Alpha message, nothing created.
+    std::vector<uint256> created;
+    boost::signals2::scoped_connection c(wallet.NotifyTransactionChanged.connect([&created](const uint256& hash, ChangeType status) {
+        if (status == CT_NEW) created.push_back(hash);
+    }));
     QString error;
-    QMetaObject::Connection conn = QObject::connect(&walletModel, &WalletModel::message,
+    QMetaObject::Connection conn = QObject::connect(&sendCoinsDialog, &SendCoinsDialog::message,
         [&error](const QString&, const QString& msg, unsigned int) { error = msg; });
-    uint256 refused = SendCoins(wallet, sendCoinsDialog, PKHash(), largest + COIN, /*rbf=*/false);
-    QObject::disconnect(conn);
-    QVERIFY(refused.IsNull());
-    QVERIFY(error.contains("No single coin covers"));
-
-    // Within one coin: sent with exactly one input.
-    uint256 txid = SendCoins(wallet, sendCoinsDialog, PKHash(), 5 * COIN, /*rbf=*/false);
-    QVERIFY(!txid.IsNull());
-    {
+    const CTxDestination to{PKHash()};
+    auto check_sent = [&](size_t expect_txs, CAmount amount) {
+        QCOMPARE(created.size(), expect_txs);
+        CAmount paid{0};
         LOCK(wallet.cs_wallet);
-        const wallet::CWalletTx* wtx = wallet.GetWalletTx(txid);
-        QVERIFY(wtx);
-        QCOMPARE(wtx->tx->vin.size(), size_t{1});
+        for (const uint256& txid : created) {
+            const wallet::CWalletTx* wtx = wallet.GetWalletTx(txid);
+            QVERIFY(wtx);
+            QCOMPARE(wtx->tx->vin.size(), size_t{1});
+            for (const CTxOut& out : wtx->tx->vout) {
+                if (out.scriptPubKey == GetScriptForDestination(to)) paid += out.nValue;
+            }
+        }
+        QCOMPARE(paid, amount);
+    };
+
+    // Within one coin the plan is a single transaction, so the dialog keeps its usual flow.
+    {
+        auto plan = walletModel.wallet().createAlphaBatch(to, 5 * COIN, /*subtract_fee=*/false, /*send_max=*/false,
+                                                          wallet::CCoinControl{}, /*sign=*/false);
+        QVERIFY(plan);
+        QCOMPARE(plan->size(), size_t{1});
     }
+
+    // More than any single coin: two one-input transactions, exactly the amount, no error.
+    SendCoins(wallet, sendCoinsDialog, to, largest + COIN, /*rbf=*/false);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    check_sent(2, largest + COIN);
+
+    QObject::disconnect(conn);
 }
 // !ALPHA END
 

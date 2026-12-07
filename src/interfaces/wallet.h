@@ -50,6 +50,7 @@ struct WalletAddress;
 struct WalletBalances;
 struct WalletTx;
 struct WalletTxOut;
+struct AlphaBatchTx; // !ALPHA
 struct WalletTxStatus;
 struct WalletMigrationResult;
 
@@ -147,6 +148,13 @@ public:
         bool sign,
         int& change_pos,
         CAmount& fee) = 0;
+
+    // !ALPHA
+    //! Split a send to one destination into one-input transactions (Alpha allows one input per
+    //! transaction): the fewest possible, signed if `sign`, none committed. See CreateAlphaBatch().
+    virtual util::Result<std::vector<AlphaBatchTx>> createAlphaBatch(const CTxDestination& dest, CAmount amount,
+        bool subtract_fee, bool send_max, const wallet::CCoinControl& coin_control, bool sign) = 0;
+    // !ALPHA END
 
     //! Commit transaction.
     virtual void commitTransaction(CTransactionRef tx,
@@ -421,6 +429,17 @@ struct WalletTxStatus
 };
 
 //! Wallet transaction output.
+// !ALPHA
+//! One transaction of a send split into one-input transactions.
+struct AlphaBatchTx
+{
+    CTransactionRef tx;
+    CAmount paid{0};   //!< to the recipient
+    CAmount fee{0};
+    CAmount change{0}; //!< back to the wallet
+};
+// !ALPHA END
+
 struct WalletTxOut
 {
     CTxOut txout;

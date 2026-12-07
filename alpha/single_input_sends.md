@@ -10,8 +10,34 @@ The wallet (Alpha Qt and `alpha-cli`) now builds every transaction from a single
 - Manually selected coins (Qt coin control, or `inputs` in `send`, `fundrawtransaction`,
   `walletcreatefundedpsbt`, `sendall`) must be exactly one coin, and it must cover the amount.
   A selected coin is never topped up with another.
-- Qt: "Use available balance" fills in the largest coin (or the one selected coin), not the
-  whole balance. Coin control marks a selection of more than one coin in red.
+- A send to several recipients at once is one transaction, so it must fit in one coin; Qt's
+  "Use available balance" then offers the largest coin (or the one selected coin).
+
+## Sends no single coin covers: one transaction per coin
+
+A send to one address that no single coin covers goes out as several one-input transactions,
+the fewest possible: coins are spent whole, largest first, and the last transaction uses the
+smallest coin that covers what is left (with change). Each pays its own fee. All are created and
+checked to pay exactly the amount before any is broadcast.
+
+- **Qt:** press Send as usual. If the amount needs more than one coin, the confirmation shows how
+  many transactions it takes, what the recipient receives and the total fee; confirming broadcasts
+  them all. "Use available balance" with "Subtract fee from amount" sends every coin (each less its
+  fee). With coin control, the selected coins are used. A send to several recipients at once is
+  still one transaction, so it must fit in one coin.
+- **alpha-cli:** `sendbatch`:
+
+```
+alpha-cli -rpcwallet=<wallet> sendbatch <address> <amount>
+alpha-cli -rpcwallet=<wallet> -named sendbatch address=<address> amount=250 dry_run=true   # plan only
+alpha-cli -rpcwallet=<wallet> -named sendbatch address=<address> send_max=true             # everything
+```
+
+Options: `subtractfeefromamount` (the coins give up the amount; the recipient gets it less all
+fees), `send_max`, `inputs` (only these coins), `max_transactions` (default 500), `dry_run`,
+`conf_target`, `estimate_mode`, `fee_rate`, `comment`, `comment_to`. The result lists every
+transaction: its coin, what it pays, its fee and change. A send one coin covers gives a single
+transaction, as `sendtoaddress` would.
 
 ## Transactions stuck from older versions
 
@@ -29,4 +55,5 @@ or in Qt: Transactions, right-click the unconfirmed transaction, "Abandon transa
 
 - Unit: `src/test/test_bitcoin --run_test=coinselector_tests`
 - Qt: `src/qt/test/test_bitcoin-qt` (WalletTests, Alpha single-coin section)
-- Regtest, real node: `test/alpha/wallet_single_input_sends.py --bindir=<dir with alphad and alpha-cli>`
+- Regtest, real node: `test/alpha/wallet_single_input_sends.py` and `test/alpha/wallet_batch_sends.py`
+  (`--bindir=<dir with alphad and alpha-cli>`)

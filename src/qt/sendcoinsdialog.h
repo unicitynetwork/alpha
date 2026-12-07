@@ -82,6 +82,9 @@ private:
     void minimizeFeeSection(bool fMinimize);
     // Format confirmation message
     bool PrepareSendText(QString& question_string, QString& informative_text, QString& detailed_text);
+    // !ALPHA: a send no single coin covers goes out as several one-input transactions.
+    // Returns true when it handled the send (sent, cancelled or refused with a message).
+    bool trySendAlphaBatch();
     /* Sign PSBT using external signer.
      *
      * @param[in,out] psbtx the PSBT to sign
