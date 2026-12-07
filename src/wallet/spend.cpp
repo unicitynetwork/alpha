@@ -530,7 +530,9 @@ FilteredOutputGroups GroupOutputs(const CWallet& wallet,
 {
     FilteredOutputGroups filtered_groups;
 
-    if (!coin_sel_params.m_avoid_partial_spends) {
+    // !ALPHA: one coin per transaction, so grouping coins by address serves no purpose there; and a
+    // group's eligibility (lowest depth, summed ancestors) could reject a coin that is fine alone.
+    if (!coin_sel_params.m_avoid_partial_spends || g_isAlpha) {
         // Allowing partial spends means no grouping. Each COutput gets its own OutputGroup
         for (const auto& [type, outputs] : coins.coins) {
             for (const COutput& output : outputs) {
@@ -897,9 +899,6 @@ util::Result<SelectionResult> AutomaticCoinSelection(const CWallet& wallet, Coin
                 {CoinEligibilityFilter(1, 6, 0), /*allow_mixed_output_types=*/false},
                 {CoinEligibilityFilter(1, 1, 0)},
         };
-        // !ALPHA: one coin per transaction, so a coin may be taken out of its address group on its own
-        // (groups hold at most OUTPUT_GROUP_MAX_ENTRIES coins; without this the rest could never be picked).
-        if (g_isAlpha) ordered_filters.push_back({CoinEligibilityFilter(1, 1, 0, 0, /*include_partial=*/true)});
         // Fall back to using zero confirmation change (but with as few ancestors in the mempool as
         // possible) if we cannot fund the transaction otherwise.
         if (wallet.m_spend_zero_conf_change) {

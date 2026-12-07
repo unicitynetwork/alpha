@@ -548,7 +548,7 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
     QLabel *label = dialog->findChild<QLabel *>("labelCoinControlInsuffFunds");
     if (label) {
         // !ALPHA: a transaction spends exactly one coin, so more than one selected coin cannot be sent.
-        label->setText(too_many_coins ? tr("Select one coin: Alpha transactions spend exactly one.") : tr("Insufficient funds!"));
+        if (g_isAlpha) label->setText(too_many_coins ? tr("Select one coin: Alpha transactions spend exactly one.") : tr("Insufficient funds!"));
         label->setVisible(too_many_coins || nChange < 0);
     }
 }

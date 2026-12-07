@@ -38,19 +38,22 @@ def check(name, ok, detail=""):
 
 
 class Node:
-    def __init__(self, bindir, datadir):
+    def __init__(self, bindir, datadir, extra_args=()):
         self.bindir, self.datadir = bindir, datadir
         with socket.socket() as sock:  # a free port, so runs never collide
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         self.args = [f"-datadir={datadir}", "-chain=alpharegtest", "-rpcuser=u", "-rpcpassword=p", f"-rpcport={port}"]
         self.proc = None
+        self.extra_args = list(extra_args)
 
     def start(self):
         self.proc = subprocess.Popen([os.path.join(self.bindir, "alphad"), *self.args, "-server", "-listen=0", "-connect=0",
-                          "-fallbackfee=0.0001", "-txindex=1", "-printtoconsole=0"],
+                          "-fallbackfee=0.0001", "-txindex=1", "-printtoconsole=0", *self.extra_args],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(120):
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"alphad exited during startup (code {self.proc.returncode})")
             try:
                 self.cli("getblockchaininfo")
                 return
@@ -85,11 +88,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bindir", default="src")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--avoidpartialspends", action="store_true", help="run with coins grouped by address")
     opts = ap.parse_args()
     datadir = tempfile.mkdtemp(prefix="alpha-single-input-")
-    node = Node(os.path.abspath(opts.bindir), datadir)
-    node.start()
+    node = Node(os.path.abspath(opts.bindir), datadir, ["-avoidpartialspends=1"] if opts.avoidpartialspends else [])
     try:
+        node.start()
         run(node)
     finally:
         node.stop()
@@ -224,6 +228,8 @@ def run(node):
     unspent = sorted(node.cli("listunspent", wallet="user"), key=lambda u: u["amount"])
     big = unspent[-1]
     node.cli("lockunspent", "unlock=false", f"transactions={json.dumps([{'txid': big['txid'], 'vout': big['vout']}])}", wallet="user")
+    check("locked-coin case has a covering coin to lock", len(unspent) > 1 and unspent[-2]["amount"] + Decimal("0.01") < big["amount"],
+          f"coins: {[u['amount'] for u in unspent]}")
     if len(unspent) > 1 and unspent[-2]["amount"] + Decimal("0.01") < big["amount"]:
         fails("the only covering coin is locked: refused", lambda: node.cli("sendtoaddress", f"address={dest}",
               f"amount={unspent[-2]['amount'] + Decimal('0.005')}", wallet="user"), "No single coin covers")
