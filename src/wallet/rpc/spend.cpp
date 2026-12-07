@@ -323,6 +323,152 @@ RPCHelpMan sendtoaddress()
     };
 }
 
+// !ALPHA
+RPCHelpMan sendbatch()
+{
+    return RPCHelpMan{"sendbatch",
+        "\nSend an amount to one address as several transactions, one coin each.\n"
+        "Alpha transactions spend exactly one coin, so a send no single coin covers is split into\n"
+        "the fewest one-input transactions: coins are spent whole, largest first, and the last\n"
+        "transaction uses the smallest coin that covers what is left (with change). Each transaction\n"
+        "pays its own fee. All are created and checked before any is broadcast.\n"
+        "A send one coin covers gives a single transaction, as sendtoaddress would." +
+        HELP_REQUIRING_PASSPHRASE,
+        {
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The Alpha address to send to."},
+            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "The amount in " + CURRENCY_UNIT + " the recipient receives (less all fees with subtractfeefromamount). Omit with send_max."},
+            {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
+                {
+                    {"subtractfeefromamount", RPCArg::Type::BOOL, RPCArg::Default{false}, "Take the fees out of the amount: the coins give up the amount, the recipient gets it less all fees."},
+                    {"send_max", RPCArg::Type::BOOL, RPCArg::Default{false}, "Send every coin (or every selected input) whole, each less its fee. Coins too small to pay their own fee are left."},
+                    {"inputs", RPCArg::Type::ARR, RPCArg::Default{UniValue::VARR}, "Spend only these coins.",
+                        {
+                            {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
+                                {
+                                    {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction id"},
+                                    {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output number"},
+                                },
+                            },
+                        },
+                    },
+                    {"max_transactions", RPCArg::Type::NUM, RPCArg::Default{500}, "Refuse a send that needs more transactions than this."},
+                    {"dry_run", RPCArg::Type::BOOL, RPCArg::Default{false}, "Only plan: report the transactions without signing or broadcasting them."},
+                    {"conf_target", RPCArg::Type::NUM, RPCArg::DefaultHint{"wallet -txconfirmtarget"}, "Confirmation target in blocks"},
+                    {"estimate_mode", RPCArg::Type::STR, RPCArg::Default{"unset"}, "The fee estimate mode, must be one of (case insensitive):\n"
+                     "\"" + FeeModes("\"\n\"") + "\""},
+                    {"fee_rate", RPCArg::Type::AMOUNT, RPCArg::DefaultHint{"not set, fall back to wallet fee estimation"}, "Specify a fee rate in " + CURRENCY_ATOM + "/vB."},
+                    {"comment", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "A comment stored in the wallet with each transaction."},
+                    {"comment_to", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Who the payment is for, stored in the wallet with each transaction."},
+                },
+            },
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "complete", "Whether the transactions were broadcast (false for dry_run)"},
+                {RPCResult::Type::NUM, "transactions", "Number of transactions"},
+                {RPCResult::Type::STR_AMOUNT, "amount", "What the recipient receives, all transactions together"},
+                {RPCResult::Type::STR_AMOUNT, "fee", "All fees together"},
+                {RPCResult::Type::ARR, "txids", "The transaction ids, in order", {{RPCResult::Type::STR_HEX, "", ""}}},
+                {RPCResult::Type::ARR, "details", "One entry per transaction",
+                    {
+                        {RPCResult::Type::OBJ, "", "",
+                            {
+                                {RPCResult::Type::STR_HEX, "txid", "Transaction id"},
+                                {RPCResult::Type::STR, "input", "The coin spent, txid:vout"},
+                                {RPCResult::Type::STR_AMOUNT, "coin", "Its value"},
+                                {RPCResult::Type::STR_AMOUNT, "paid", "Paid to the recipient"},
+                                {RPCResult::Type::STR_AMOUNT, "fee", "Fee"},
+                                {RPCResult::Type::STR_AMOUNT, "change", "Change back to the wallet"},
+                            }},
+                    }},
+                {RPCResult::Type::NUM, "skipped_coins", /*optional=*/true, "send_max: coins too small to pay their own fee"},
+                {RPCResult::Type::STR_AMOUNT, "skipped_value", /*optional=*/true, "send_max: their value"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("sendbatch", "\"" + EXAMPLE_ADDRESS[0] + "\" 250")
+            + HelpExampleCli("-named sendbatch", "address=\"" + EXAMPLE_ADDRESS[0] + "\" amount=250 dry_run=true")
+            + HelpExampleCli("-named sendbatch", "address=\"" + EXAMPLE_ADDRESS[0] + "\" send_max=true")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return UniValue::VNULL;
+    pwallet->BlockUntilSyncedToCurrentChain();
+
+    const UniValue options{request.params[2].isNull() ? UniValue::VOBJ : request.params[2]};
+    const bool send_max{options.exists("send_max") && options["send_max"].get_bool()};
+    const bool subtract_fee{options.exists("subtractfeefromamount") && options["subtractfeefromamount"].get_bool()};
+    const bool dry_run{options.exists("dry_run") && options["dry_run"].get_bool()};
+    const int64_t max_txs{options.exists("max_transactions") ? options["max_transactions"].getInt<int64_t>() : 500};
+    if (max_txs < 1) throw JSONRPCError(RPC_INVALID_PARAMETER, "max_transactions must be at least 1");
+    if (send_max && !request.params[1].isNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Give either an amount or send_max, not both");
+    if (!send_max && request.params[1].isNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Missing amount (or send_max)");
+    const CAmount amount{send_max ? 0 : AmountFromValue(request.params[1])};
+
+    CTxDestination dest = DecodeDestination(request.params[0].get_str());
+    if (!IsValidDestination(dest)) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
+
+    if (pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Error: Private keys are disabled for this wallet");
+    }
+
+    LOCK(pwallet->cs_wallet);
+    CCoinControl coin_control;
+    SetFeeEstimateMode(*pwallet, coin_control, options["conf_target"], options["estimate_mode"], options["fee_rate"], /*override_min_fee=*/false);
+    if (options.exists("inputs")) {
+        for (const UniValue& in : options["inputs"].getValues()) {
+            const Txid txid{Txid::FromUint256(ParseHashO(in, "txid"))};
+            const int vout{in.find_value("vout").getInt<int>()};
+            if (vout < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, vout cannot be negative");
+            coin_control.Select(COutPoint(txid, vout));
+        }
+    }
+    if (!dry_run) EnsureWalletIsUnlocked(*pwallet);
+
+    auto res{CreateAlphaBatch(*pwallet, dest, amount, subtract_fee, send_max, coin_control, static_cast<size_t>(max_txs), /*sign=*/!dry_run)};
+    if (!res) throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, util::ErrorString(res).original);
+
+    mapValue_t map_value;
+    if (options.exists("comment") && !options["comment"].get_str().empty()) map_value["comment"] = options["comment"].get_str();
+    if (options.exists("comment_to") && !options["comment_to"].get_str().empty()) map_value["to"] = options["comment_to"].get_str();
+
+    UniValue txids(UniValue::VARR), details(UniValue::VARR);
+    for (const auto& r : res->txs) {
+        const CTxIn& in{r.tx->vin.at(0)};
+        CAmount coin{0}, paid{0}, change{0};
+        if (const CWalletTx* prev{pwallet->GetWalletTx(in.prevout.hash)}) coin = prev->tx->vout.at(in.prevout.n).nValue;
+        for (unsigned int i = 0; i < r.tx->vout.size(); ++i) (r.change_pos && i == *r.change_pos ? change : paid) += r.tx->vout[i].nValue;
+        UniValue d(UniValue::VOBJ);
+        d.pushKV("txid", r.tx->GetHash().GetHex());
+        d.pushKV("input", in.prevout.hash.GetHex() + ":" + ToString(in.prevout.n));
+        d.pushKV("coin", ValueFromAmount(coin));
+        d.pushKV("paid", ValueFromAmount(paid));
+        d.pushKV("fee", ValueFromAmount(r.fee));
+        d.pushKV("change", ValueFromAmount(change));
+        details.push_back(d);
+        txids.push_back(r.tx->GetHash().GetHex());
+    }
+    if (!dry_run) {
+        for (const auto& r : res->txs) pwallet->CommitTransaction(r.tx, map_value, /*orderForm=*/{});
+    }
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("complete", !dry_run);
+    result.pushKV("transactions", (uint64_t)res->txs.size());
+    result.pushKV("amount", ValueFromAmount(res->delivered));
+    result.pushKV("fee", ValueFromAmount(res->fee));
+    result.pushKV("txids", txids);
+    result.pushKV("details", details);
+    if (send_max) {
+        result.pushKV("skipped_coins", (uint64_t)res->skipped_coins);
+        result.pushKV("skipped_value", ValueFromAmount(res->skipped_value));
+    }
+    return result;
+},
+    };
+}
+// !ALPHA END
+
 RPCHelpMan sendmany()
 {
     return RPCHelpMan{"sendmany",

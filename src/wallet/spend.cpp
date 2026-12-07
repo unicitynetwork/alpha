@@ -1459,6 +1459,149 @@ util::Result<CreatedTransactionResult> CreateTransaction(
     return res;
 }
 
+// !ALPHA
+/**
+ * A send that no single coin covers, split into one-input transactions (Alpha consensus allows
+ * exactly one input per transaction). Fewest transactions: finish with the smallest unused coin
+ * that covers what is left; until one does, spend the largest unused coin whole. Every
+ * transaction is built by CreateTransaction() with that one coin preselected, so fees, change and
+ * signing are the wallet's usual ones. Nothing is committed here.
+ */
+util::Result<AlphaBatch> CreateAlphaBatch(CWallet& wallet, const CTxDestination& dest, CAmount amount, bool subtract_fee,
+                                          bool send_max, const CCoinControl& coin_control, size_t max_txs, bool sign)
+{
+    LOCK(wallet.cs_wallet);
+    if (!send_max && amount <= 0) return util::Error{_("Invalid amount")};
+    if (max_txs == 0) return util::Error{_("max_transactions must be at least 1")};
+
+    // The coins to spend: the selected ones (coin control), otherwise every available coin.
+    CCoinControl base{coin_control};
+    base.UnSelectAll();
+    base.m_allow_other_inputs = false;
+    std::vector<COutput> pool;
+    for (const COutput& c : AvailableCoins(wallet, &base).All()) {
+        if (coin_control.HasSelected() && !coin_control.IsSelected(c.outpoint)) continue;
+        if (c.depth == 0 && !wallet.m_spend_zero_conf_change) continue;
+        pool.push_back(c);
+    }
+    if (pool.empty()) return util::Error{_("No coins available to send")};
+    std::sort(pool.begin(), pool.end(), [](const COutput& a, const COutput& b) { return a.txout.nValue > b.txout.nValue; });
+
+    const CScript script{GetScriptForDestination(dest)};
+    const CAmount dust{GetDustThreshold(CTxOut(0, script), wallet.chain().relayDustFee())};
+
+    // One transaction spending `coin` alone and paying `send` (or the coin less the fee, if `sffo`).
+    auto make = [&](const COutput& coin, CAmount send, bool sffo) {
+        CCoinControl cc{base};
+        cc.Select(coin.outpoint);
+        return CreateTransaction(wallet, {CRecipient{dest, send, sffo}}, std::nullopt, cc, sign);
+    };
+    auto paid = [&](const CreatedTransactionResult& r) {
+        for (unsigned int i = 0; i < r.tx->vout.size(); ++i) {
+            if (!r.change_pos || i != *r.change_pos) return r.tx->vout[i].nValue;
+        }
+        return CAmount{0};
+    };
+
+    AlphaBatch batch;
+    std::vector<bool> used(pool.size(), false);
+    auto add = [&](size_t i, CreatedTransactionResult&& r) {
+        used[i] = true;
+        batch.coins_value += pool[i].txout.nValue;
+        batch.fee += r.fee;
+        batch.delivered += paid(r);
+        batch.txs.push_back(std::move(r));
+    };
+
+    if (send_max) {
+        // Every coin whole: the recipient gets each coin less its fee. Coins too small to pay their
+        // own fee and a non-dust output are left out (and reported).
+        for (size_t i = 0; i < pool.size(); ++i) {
+            if (batch.txs.size() == max_txs) {
+                return util::Error{strprintf(_("Sending everything needs more than %u transactions (one per coin). "
+                                               "Raise max_transactions, or send in parts."), max_txs)};
+            }
+            auto r{make(pool[i], pool[i].txout.nValue, /*sffo=*/true)};
+            if (!r) {
+                batch.skipped_value += pool[i].txout.nValue;
+                ++batch.skipped_coins;
+                continue;
+            }
+            add(i, std::move(*r));
+        }
+        if (batch.txs.empty()) return util::Error{_("No coin is large enough to pay its own fee")};
+        return batch;
+    }
+
+    // `remaining` is what is still to be paid to the recipient; with subtract_fee it is the gross
+    // amount (each transaction then takes its fee out of its own part).
+    CAmount remaining{amount};
+    CAmount last_fee{0};
+    while (remaining > 0) {
+        if (batch.txs.size() == max_txs) {
+            return util::Error{strprintf(_("This send needs more than %u transactions (one per coin). "
+                                           "Raise max_transactions, or send a smaller amount."), max_txs)};
+        }
+        // Finish with the smallest unused coin that covers what is left.
+        bool finished{false};
+        for (size_t i = pool.size(); i-- > 0;) {
+            if (used[i] || pool[i].txout.nValue < remaining) continue;
+            if (auto r{make(pool[i], remaining, subtract_fee)}) {
+                add(i, std::move(*r));
+                finished = true;
+                break;
+            }
+        }
+        if (finished) break;
+
+        // Otherwise spend the largest unused coin whole.
+        size_t big{pool.size()};
+        for (size_t i = 0; i < pool.size(); ++i) {
+            if (!used[i]) { big = i; break; }
+        }
+        if (big == pool.size()) {
+            return util::Error{strprintf(_("Insufficient funds: after the fee of each transaction (one per coin), the coins "
+                                           "can send %s %s in total."), FormatMoney(batch.delivered), CURRENCY_UNIT)};
+        }
+        auto whole{make(pool[big], pool[big].txout.nValue, /*sffo=*/true)};
+        if (!whole) {
+            // Too small to pay its own fee: so is every smaller coin.
+            return util::Error{strprintf(_("Insufficient funds: after the fee of each transaction (one per coin), the coins "
+                                           "can send %s %s in total."), FormatMoney(batch.delivered), CURRENCY_UNIT)};
+        }
+        last_fee = whole->fee;
+        const CAmount part{subtract_fee ? pool[big].txout.nValue : paid(*whole)};
+        if (subtract_fee && part >= remaining) {
+            // Only when what is left cannot pay a fee and a non-dust output from any coin.
+            return util::Error{_("The last part of this send would be too small to pay its own fee. "
+                                 "Choose a slightly larger or smaller amount.")};
+        }
+        // Leave enough for a last transaction that is not dust: if spending this coin whole would
+        // leave less, it pays less and keeps change instead. (With subtract_fee the last part also
+        // pays its own fee, which with a change output can be more than this one's: keep twice it.)
+        const CAmount floor{subtract_fee ? dust + 2 * last_fee : dust};
+        if (remaining - part > 0 && remaining - part < floor) {
+            auto r{make(pool[big], remaining - floor, subtract_fee)};
+            if (!r) return util::Error{util::ErrorString(r)};
+            remaining = floor;
+            add(big, std::move(*r));
+            continue;
+        }
+        remaining -= part;
+        add(big, std::move(*whole));
+        if (remaining < 0) return util::Error{_("Internal error: the batch plan overpays. Nothing was sent.")};
+    }
+
+    // Never hand back a plan that does not pay exactly what was asked.
+    const CAmount expected{subtract_fee ? amount - batch.fee : amount};
+    if (batch.delivered != expected) {
+        return util::Error{strprintf(_("Internal error: the batch plan pays %s instead of %s. Nothing was sent."),
+                                     FormatMoney(batch.delivered), FormatMoney(expected))};
+    }
+    return batch;
+}
+// !ALPHA END
+
 util::Result<CreatedTransactionResult> FundTransaction(CWallet& wallet, const CMutableTransaction& tx, const std::vector<CRecipient>& vecSend, std::optional<unsigned int> change_pos, bool lockUnspents, CCoinControl coinControl)
 {
     // We want to make sure tx.vout is not used now that we are passing outputs as a vector of recipients.

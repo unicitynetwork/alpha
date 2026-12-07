@@ -17,71 +17,11 @@ import argparse
 import json
 import os
 import shutil
-import socket
-import subprocess
 import sys
 import tempfile
-import time
 from decimal import Decimal
 
-PASS = 0
-FAIL = 0
-
-
-def check(name, ok, detail=""):
-    global PASS, FAIL
-    if ok:
-        PASS += 1
-    else:
-        FAIL += 1
-    print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"\n        {detail}" if not ok and detail else ""), flush=True)
-
-
-class Node:
-    def __init__(self, bindir, datadir, extra_args=()):
-        self.bindir, self.datadir = bindir, datadir
-        with socket.socket() as sock:  # a free port, so runs never collide
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        self.args = [f"-datadir={datadir}", "-chain=alpharegtest", "-rpcuser=u", "-rpcpassword=p", f"-rpcport={port}"]
-        self.proc = None
-        self.extra_args = list(extra_args)
-
-    def start(self):
-        self.proc = subprocess.Popen([os.path.join(self.bindir, "alphad"), *self.args, "-server", "-listen=0", "-connect=0",
-                          "-fallbackfee=0.0001", "-txindex=1", "-printtoconsole=0", *self.extra_args],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(120):
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"alphad exited during startup (code {self.proc.returncode})")
-            try:
-                self.cli("getblockchaininfo")
-                return
-            except RuntimeError:
-                time.sleep(0.5)
-        raise RuntimeError("alphad did not start")
-
-    def stop(self):
-        try:
-            self.cli("stop")
-        except RuntimeError:
-            pass
-        if self.proc:
-            try:
-                self.proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-
-    def cli(self, *args, wallet=None):
-        cmd = [os.path.join(self.bindir, "alpha-cli"), *self.args] + ([f"-rpcwallet={wallet}"] if wallet else []) + ["-named", *map(str, args)]
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        if p.returncode != 0:
-            raise RuntimeError(p.stderr.strip())
-        out = p.stdout.strip()
-        try:
-            return json.loads(out, parse_float=Decimal)
-        except ValueError:
-            return out
+from alpha_node import Node, RESULTS, check, mine_with_mock_time
 
 
 def main():
@@ -99,23 +39,17 @@ def main():
         node.stop()
         if not opts.keep:
             shutil.rmtree(datadir, ignore_errors=True)
-    print(f"\n{PASS} passed, {FAIL} failed")
-    sys.exit(1 if FAIL else 0)
+    print(f"\n{RESULTS['pass']} passed, {RESULTS['fail']} failed")
+    sys.exit(1 if RESULTS["fail"] else 0)
 
 
 def run(node):
     node.cli("createwallet", "wallet_name=miner")
     node.cli("createwallet", "wallet_name=user")
     mine_to = node.cli("getnewaddress", wallet="miner")
-    clock = [int(time.time())]
 
     def mine(n=1):
-        # alpharegtest allows a minimum-difficulty block once more than two block spacings (4 min)
-        # have passed since the previous block, so step mock time 5 minutes per block.
-        for _ in range(n):
-            clock[0] += 300
-            node.cli("setmocktime", f"timestamp={clock[0]}")
-            node.cli("generatetoaddress", "nblocks=1", f"address={mine_to}")
+        mine_with_mock_time(node, mine_to, n)
 
     mine(110)  # mature coinbases for the miner (10 ALPHA each)
 
