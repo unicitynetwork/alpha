@@ -31,11 +31,24 @@
 #include <wallet/wallet.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <memory>
+#include <optional>
+#include <thread>
 
+#include <QDialogButtonBox>
+#include <QEventLoop>
 #include <QFontMetrics>
+#include <QFormLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QProgressDialog>
+#include <QPushButton>
+#include <QTableWidget>
+#include <QTimer>
+#include <QVBoxLayout>
 #include <QScrollBar>
 #include <QSettings>
 #include <QTextDocument>
@@ -505,73 +518,187 @@ bool SendCoinsDialog::trySendAlphaBatch()
     const CAmount available{model->getAvailableBalance(&coin_control)};
     // Exactly the balance ("Use available balance"); a larger amount is refused as usual, not reinterpreted.
     const bool send_max{rcp.fSubtractFeeFromAmount && rcp.amount == available};
-    // Decide without signing (no passphrase needed): a send one coin covers keeps the usual flow,
-    // which asks for the passphrase once. So does a send the batch cannot plan, so the usual flow
-    // reports why, unless the plan failed for a batch-only reason.
+
+    // 1. Plan, without signing (no passphrase yet), on a worker thread so the window stays responsive,
+    //    with a progress dialog that can cancel it.
+    std::optional<util::Result<std::vector<interfaces::AlphaBatchTx>>> planned;
     {
-        auto plan = model->wallet().createAlphaBatch(dest, send_max ? 0 : rcp.amount, rcp.fSubtractFeeFromAmount, send_max,
-                                                     coin_control, /*sign=*/false);
-        if (!plan) {
-            const std::string err{util::ErrorString(plan).original};
-            if (err.find("(one per coin)") == std::string::npos) return false;
-            Q_EMIT message(tr("Send Coins"), QString::fromStdString(util::ErrorString(plan).translated), CClientUIInterface::MSG_ERROR);
-            return true;
+        std::atomic<bool> cancel{false}, finished{false};
+        std::atomic<CAmount> done{0}, total{0};
+        std::atomic<size_t> ntx{0};
+        QProgressDialog progress(tr("Planning the transactions…"), tr("Cancel"), 0, 0, this);
+        progress.setObjectName("alphaBatchPlanning");
+        progress.setWindowTitle(tr("Send Coins"));
+        // Application-modal and shown for as long as the worker runs, including after Cancel: shutdown,
+        // closing or unloading the wallet wait while a modal dialog is up (they would delete the
+        // wallet model, this dialog and the wallet under the worker).
+        progress.setWindowModality(Qt::ApplicationModal);
+        progress.setMinimumDuration(0);
+        progress.setAutoClose(false);
+        progress.setAutoReset(false);
+        connect(&progress, &QProgressDialog::canceled, [&] {
+            cancel = true;
+            progress.setLabelText(tr("Cancelling…"));
+            progress.show(); // QProgressDialog hides itself on cancel; stay up until the worker stops
+        });
+        QEventLoop loop;
+        QTimer tick;
+        tick.setInterval(100);
+        connect(&tick, &QTimer::timeout, [&] {
+            if (finished) { loop.quit(); return; }
+            if (cancel) { if (!progress.isVisible()) progress.show(); return; }
+            const CAmount t{total}, d{done};
+            if (t > 0) {
+                progress.setMaximum(1000);
+                progress.setValue(static_cast<int>(std::min<CAmount>(d * 1000 / t, 999)));
+            } else {
+                progress.setValue(0); // busy indicator until the first step
+            }
+            const size_t n{ntx};
+            progress.setLabelText(n == 1 ? tr("Planning the transactions… 1 transaction so far.")
+                                         : tr("Planning the transactions… %1 transactions so far.").arg(n));
+        });
+        interfaces::Wallet& wallet{model->wallet()};
+        // No second send while this one plans (the progress dialog only shows after a moment).
+        struct DisableUntilDone {
+            QWidget* w;
+            explicit DisableUntilDone(QWidget* w_) : w{w_} { w->setEnabled(false); }
+            ~DisableUntilDone() { w->setEnabled(true); }
+        } send_off{ui->sendButton};
+        std::thread worker([&] {
+            try {
+                // Change addresses are not kept here: signAlphaBatch() marks the plan's as used.
+                planned.emplace(wallet.createAlphaBatch(dest, send_max ? 0 : rcp.amount, rcp.fSubtractFeeFromAmount, send_max,
+                    coin_control, /*sign=*/false, /*keep_change=*/false,
+                    [&](CAmount d, CAmount t, size_t n) { done = d; total = t; ntx = n; return !cancel.load(); }));
+            } catch (const std::exception& e) {
+                planned.emplace(util::Error{Untranslated(strprintf("Planning failed: %s", e.what()))});
+            } catch (...) {
+                planned.emplace(util::Error{Untranslated("Planning failed: unknown error")});
+            }
+            finished = true;
+        });
+        progress.show();
+        tick.start();
+        loop.exec();
+        worker.join();
+        const bool cancelled{cancel};
+        progress.disconnect(); // closing a QProgressDialog emits canceled()
+        progress.close();
+        if (cancelled) return true; // cancelled: back to the form, values kept
+    }
+    auto& plan{*planned};
+    if (!plan) {
+        // A send the batch cannot plan for a reason a single transaction would also hit: the usual
+        // flow reports it. Batch-only reasons are reported here.
+        const std::string err{util::ErrorString(plan).original};
+        if (err.find("(one per coin)") == std::string::npos && err.rfind("Planning failed", 0) != 0) return false;
+        Q_EMIT message(tr("Send Coins"), QString::fromStdString(util::ErrorString(plan).translated), CClientUIInterface::MSG_ERROR);
+        return true;
+    }
+    // One transaction: the usual flow, unless several coins are selected (it accepts only one).
+    if (plan->size() <= 1 && !coin_control.HasSelected()) return false;
+
+    // 2. Show what was planned. Back keeps the form as it is, to change and plan again.
+    const BitcoinUnit unit{model->getOptionsModel()->getDisplayUnit()};
+    CAmount paid{0}, fee{0}, spent{0};
+    for (const auto& t : *plan) {
+        paid += t.paid;
+        fee += t.fee;
+        spent += t.coin;
+    }
+    {
+        QDialog review(this);
+        review.setObjectName("alphaBatchReview");
+        review.setWindowTitle(tr("Review and sign"));
+        auto* layout = new QVBoxLayout(&review);
+        auto* note = new QLabel(tr("Check the recipient and the amount. Nothing is signed or sent until you press "
+                                   "Sign & broadcast; \"Back to edit\" keeps your values to change and plan again."), &review);
+        note->setWordWrap(true);
+        layout->addWidget(note);
+        auto* form = new QFormLayout();
+        QString to = GUIUtil::HtmlEscape(rcp.address);
+        if (!rcp.label.isEmpty()) to += " (" + GUIUtil::HtmlEscape(rcp.label) + ")";
+        auto* to_label = new QLabel(to, &review);
+        to_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        form->addRow(tr("To:"), to_label);
+        form->addRow(tr("Amount:"), new QLabel("<b>" + BitcoinUnits::formatHtmlWithUnit(unit, paid) + "</b>", &review));
+        form->addRow(tr("Transactions:"), new QLabel(tr("%1 · one per coin, each with its own fee").arg(plan->size()), &review));
+        layout->addLayout(form);
+        auto* table = new QTableWidget(static_cast<int>(plan->size()), 5, &review);
+        table->setObjectName("alphaBatchTable");
+        table->setHorizontalHeaderLabels({tr("Transaction"), tr("Coin spent"), tr("To recipient"), tr("Change back to you"), tr("Fee")});
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionMode(QAbstractItemView::NoSelection);
+        table->verticalHeader()->setVisible(false);
+        table->setFocusPolicy(Qt::NoFocus);
+        auto cell = [&](int row, int col, const QString& text) {
+            auto* item = new QTableWidgetItem(text);
+            item->setTextAlignment(col == 0 ? Qt::AlignCenter : (Qt::AlignRight | Qt::AlignVCenter));
+            table->setItem(row, col, item);
+        };
+        for (int i = 0; i < static_cast<int>(plan->size()); ++i) {
+            const auto& t = (*plan)[i];
+            cell(i, 0, tr("%1 of %2").arg(i + 1).arg(plan->size()));
+            cell(i, 1, BitcoinUnits::formatWithUnit(unit, t.coin));
+            cell(i, 2, BitcoinUnits::formatWithUnit(unit, t.paid));
+            cell(i, 3, t.change > 0 ? BitcoinUnits::formatWithUnit(unit, t.change) : tr("none"));
+            cell(i, 4, BitcoinUnits::formatWithUnit(unit, t.fee));
         }
-        // One transaction: the usual flow, unless several coins are selected (it accepts only one).
-        if (plan->size() <= 1 && !coin_control.HasSelected()) return false;
+        table->resizeColumnsToContents();
+        table->horizontalHeader()->setStretchLastSection(true);
+        // Wide enough for every column; tall enough for up to 12 rows, then it scrolls.
+        int width{2 * table->frameWidth() + table->verticalScrollBar()->sizeHint().width()};
+        for (int c = 0; c < table->columnCount(); ++c) width += table->columnWidth(c);
+        int height{2 * table->frameWidth() + table->horizontalHeader()->height()};
+        for (int r = 0; r < std::min(table->rowCount(), 12); ++r) height += table->rowHeight(r);
+        table->setMinimumWidth(width);
+        table->setMinimumHeight(height);
+        layout->addWidget(table);
+        auto* totals = new QLabel(tr("Total fees: %1").arg(BitcoinUnits::formatHtmlWithUnit(unit, fee)), &review);
+        layout->addWidget(totals);
+        if (send_max && available > spent) {
+            auto* left = new QLabel(tr("%1 in coins too small to pay their own fee (or not yet confirmed) stays in the wallet.")
+                                        .arg(BitcoinUnits::formatWithUnit(unit, available - spent)), &review);
+            left->setWordWrap(true);
+            layout->addWidget(left);
+        }
+        auto* buttons = new QDialogButtonBox(&review);
+        QPushButton* back = buttons->addButton(tr("Back to edit"), QDialogButtonBox::RejectRole);
+        back->setObjectName("alphaBatchBack");
+        QPushButton* go = buttons->addButton(tr("Sign && broadcast"), QDialogButtonBox::AcceptRole);
+        go->setObjectName("alphaBatchSign");
+        back->setDefault(true); // Enter does not send
+        connect(buttons, &QDialogButtonBox::accepted, &review, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &review, &QDialog::reject);
+        layout->addWidget(buttons);
+        note->setMaximumWidth(table->minimumWidth());
+        review.adjustSize();
+        if (review.exec() != QDialog::Accepted) return true; // back to the form, values kept
     }
 
-    // Sign, then lock again before the confirmation (as the usual flow does).
-    std::vector<interfaces::AlphaBatchTx> signed_txs;
+    // 3. Sign exactly what was reviewed (the passphrase is asked now), then lock again.
+    std::vector<CTransactionRef> unsigned_txs;
+    for (const auto& t : *plan) unsigned_txs.push_back(t.tx);
+    std::vector<CTransactionRef> signed_txs;
     {
         WalletModel::UnlockContext ctx(model->requestUnlock());
         if (!ctx.isValid()) return true; // unlock cancelled
-        auto signed_plan = model->wallet().createAlphaBatch(dest, send_max ? 0 : rcp.amount, rcp.fSubtractFeeFromAmount, send_max,
-                                                            coin_control, /*sign=*/true);
-        if (!signed_plan) {
-            Q_EMIT message(tr("Send Coins"), QString::fromStdString(util::ErrorString(signed_plan).translated), CClientUIInterface::MSG_ERROR);
+        auto res = model->wallet().signAlphaBatch(unsigned_txs);
+        if (!res) {
+            Q_EMIT message(tr("Send Coins"), QString::fromStdString(util::ErrorString(res).translated), CClientUIInterface::MSG_ERROR);
             return true;
         }
-        signed_txs = std::move(*signed_plan);
-    }
-    const auto* res = &signed_txs;
-
-    const BitcoinUnit unit{model->getOptionsModel()->getDisplayUnit()};
-    CAmount paid{0}, fee{0}, spent{0};
-    QStringList lines;
-    for (size_t i = 0; i < res->size(); ++i) {
-        const auto& t = (*res)[i];
-        paid += t.paid;
-        fee += t.fee;
-        spent += t.paid + t.fee + t.change;
-        QString line = tr("Transaction %1: %2 to the recipient, fee %3").arg(i + 1)
-            .arg(BitcoinUnits::formatWithUnit(unit, t.paid), BitcoinUnits::formatWithUnit(unit, t.fee));
-        if (t.change > 0) line += tr(", change %1").arg(BitcoinUnits::formatWithUnit(unit, t.change));
-        lines << line;
-    }
-    QString question = tr("Alpha transactions spend exactly one coin each, so this send is split into %n transaction(s).", "", res->size());
-    question += "<br/><br/>" + tr("To: %1").arg(GUIUtil::HtmlEscape(rcp.address));
-    if (!rcp.label.isEmpty()) question += " (" + GUIUtil::HtmlEscape(rcp.label) + ")";
-    question += "<br/>" + tr("The recipient receives: <b>%1</b>").arg(BitcoinUnits::formatHtmlWithUnit(unit, paid));
-    question += "<br/>" + tr("Total fee: %1").arg(BitcoinUnits::formatHtmlWithUnit(unit, fee));
-    QString informative = tr("All %n transaction(s) are broadcast together; each pays its own fee.", "", res->size());
-    if (send_max && available > spent) {
-        informative += " " + tr("%1 in coins too small to pay their own fee (or not yet confirmed) stays in the wallet.")
-                                 .arg(BitcoinUnits::formatWithUnit(unit, available - spent));
+        signed_txs = std::move(*res);
     }
 
-    auto dialog = new SendConfirmationDialog(tr("Confirm send coins"), question, informative, lines.join("\n"),
-                                             SEND_CONFIRM_DELAY, /*enable_send=*/true, /*always_show_unsigned=*/false, this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    // TODO: Replace QDialog::exec() with safer QDialog::show().
-    if (static_cast<QMessageBox::StandardButton>(dialog->exec()) != QMessageBox::Yes) return true;
-
-    // As WalletModel::sendCoins: the message goes in the order form, the label in the address book.
+    // 4. Broadcast, and say where each transaction ended up. As WalletModel::sendCoins: the message
+    //    goes in the order form, the label in the address book.
     interfaces::WalletOrderForm order_form;
     if (!rcp.message.isEmpty()) order_form.emplace_back("Message", rcp.message.toStdString());
-    for (const auto& t : *res) {
-        model->wallet().commitTransaction(t.tx, /*value_map=*/{}, order_form);
-        Q_EMIT coinsSent(t.tx->GetHash());
+    const std::vector<interfaces::AlphaTxState> states = model->wallet().commitAlphaBatch(signed_txs, order_form);
+    for (size_t i = 0; i < signed_txs.size(); ++i) {
+        if (states[i] != interfaces::AlphaTxState::REFUSED) Q_EMIT coinsSent(signed_txs[i]->GetHash());
     }
     {
         std::string name;
@@ -585,6 +712,45 @@ bool SendCoinsDialog::trySendAlphaBatch()
     accept();
     m_coin_control->UnSelectAll();
     coinControlUpdateLabels();
+
+    std::vector<uint256> refused;
+    size_t in_mempool{0}, not_broadcast{0};
+    for (size_t i = 0; i < states.size(); ++i) {
+        if (states[i] == interfaces::AlphaTxState::IN_MEMPOOL) ++in_mempool;
+        if (states[i] == interfaces::AlphaTxState::NOT_BROADCAST) ++not_broadcast;
+        if (states[i] == interfaces::AlphaTxState::REFUSED) refused.push_back(signed_txs[i]->GetHash());
+    }
+    if (refused.empty()) {
+        QString text = tr("%1 transactions sent.").arg(signed_txs.size());
+        if (not_broadcast) text += " " + tr("Wallet broadcasting is off: they are stored in the wallet, not broadcast.");
+        Q_EMIT message(tr("Send Coins"), text, CClientUIInterface::MSG_INFORMATION);
+        return true;
+    }
+    // The node refused some (they can never confirm): offer to abandon them, which frees their coins.
+    QStringList ids;
+    for (const uint256& id : refused) ids << QString::fromStdString(id.GetHex());
+    QMessageBox box(QMessageBox::Warning, tr("Send Coins"),
+        tr("%1 of %2 transactions are in the mempool. The node refused %3, so they will not confirm "
+           "and their coins stay reserved until abandoned.")
+            .arg(in_mempool).arg(signed_txs.size()).arg(refused.size()),
+        QMessageBox::NoButton, this);
+    box.setObjectName("alphaBatchRefused");
+    box.setDetailedText(ids.join("\n"));
+    QPushButton* abandon = box.addButton(tr("Abandon refused transactions"), QMessageBox::AcceptRole);
+    abandon->setObjectName("alphaBatchAbandon");
+    QPushButton* keep = box.addButton(tr("Keep them"), QMessageBox::RejectRole);
+    keep->setObjectName("alphaBatchKeep");
+    box.exec();
+    if (box.clickedButton() == abandon) {
+        size_t abandoned{0};
+        for (const uint256& id : refused) abandoned += model->wallet().abandonTransaction(id) ? 1 : 0;
+        if (abandoned < refused.size()) {
+            Q_EMIT message(tr("Send Coins"),
+                tr("%1 of %2 refused transactions could not be abandoned (one may have reached the mempool since). "
+                   "Check them in the Transactions tab.").arg(refused.size() - abandoned).arg(refused.size()),
+                CClientUIInterface::MSG_WARNING);
+        }
+    }
     return true;
 }
 // !ALPHA END
